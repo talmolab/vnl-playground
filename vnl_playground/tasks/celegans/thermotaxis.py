@@ -25,12 +25,15 @@ resting height and every proprioceptive input are identical to the other C. eleg
 tasks; the worm cannot fall off, hence the planar out-of-bounds termination rather
 than a z-threshold one.
 
-This is the deterministic v1: a fixed left start, a fixed setpoint anchored on the
-right, and a linear left->right gradient the worm traverses. The config /
-``info`` schema and the :class:`Gradient` factory are architected so per-episode
-randomization (setpoint / start / gradient shape) and optional observation noise /
-delay can be enabled later without a redesign, including across vmapped parallel
-environments.
+Defaults are deterministic: a fixed start at the origin, a fixed setpoint anchored on
+the right, and a linear left->right gradient the worm traverses. Per-episode
+randomization is opt-in and driven entirely by the key passed to ``reset``, so it works
+under vmap. The planar start is a ``low``/``high`` interval per axis (``init_x`` /
+``init_y``), uniform-sampled unless the two are equal; every gradient parameter
+(``gradient_cfg``: setpoint, anchor, temperature range, extent) follows the separate
+leaf convention of :mod:`vnl_playground.tasks.celegans.gradients`, where a length-2
+iterable is ``[low, high]`` bounds, and ``gradient_type`` takes a list to randomize the
+field shape.
 """
 
 import collections
@@ -61,16 +64,30 @@ def default_config() -> config_dict.ConfigDict:
         episode_length=2000,
         action_repeat=1,
         init_z=0.0,
-        # fixed start on the cold/left side (v1 deterministic). Scale is sized to the
-        # worm: ~0.01-0.03 cm/s over a 200 s episode -> a ~1 cm start->setpoint
-        # distance is reachable well within the episode.
-        init_x=-0.5,
-        init_y=0.0,
+        # Planar start position, written to the root slide joints by reset(). Each
+        # coordinate is a ``low``/``high`` interval that is uniform-sampled once per
+        # episode; ``low == high`` is the deterministic case and skips the sample
+        # entirely. So ``init_x.low=-1.0, init_x.high=-0.5, init_y.low=-0.5,
+        # init_y.high=0.5`` starts the worm anywhere in that rectangle on the cold side,
+        # while the default below is the fixed origin start. The intervals are checked
+        # against the thermal region at construction.
+        #
+        # The worm starts cold at the default because the setpoint is anchored to the
+        # right (`gradient_cfg.setpoint_loc`): the body spawns ~0.05 cm behind the root
+        # joint coordinate, so a start at x=0 gives a 1.05 cm traverse to
+        # setpoint_loc.x = 1.0.
+        #
+        # Randomizing the start randomizes the start error too, and the `temperature`
+        # reward's exp_scale is tuned against that error (~start error / 1.4, see the
+        # note in `reward_terms`) -- retune it against the *mean* start error of the
+        # sampled rectangle if you widen these intervals substantially.
+        init_x={"low":0.0, "high":0.0},
+        init_y={"low":0.0, "high":0.0},
         # kwargs for Gradient.make_gradient; any iterable leaf is [low, high] bounds
-        gradient_cfg=config_dict.create(
+        gradient_cfg=dict(
             gradient_type="linear",  # str | list[str] | "random"; default linear
             setpoint=23.0,  # target temp AT setpoint_loc
-            setpoint_loc=(0.5, 0.0),  # (x, y) anchor; each element scalar or [lo, hi]
+            setpoint_loc=(1.0, 0.0),  # (x, y) anchor; each element scalar or [lo, hi]
             min_temp=15.0,
             max_temp=25.0,
             # (Lx, Ly) half-extents of the *thermal region*, a subregion of the
@@ -97,7 +114,7 @@ def default_config() -> config_dict.ConfigDict:
         # give the ``thermal_stress`` reward a nonzero weight for a graded cost, and/or
         # add a ``thermal_dose`` entry to termination_criteria to end episodes that
         # spend too long outside the tolerance band. Both are OFF by default.
-        thermal=config_dict.create(
+        thermal=dict(
             hot_tol=2.0,
             cold_tol=4.0,
             dose_scale=30.0,  # divides the dose to make the observed value O(1)
@@ -126,7 +143,7 @@ def default_config() -> config_dict.ConfigDict:
         # level and cannot tell the two apart -- it has to infer motion from
         # proprioception or carry it in an RNN state. 1-3 steps (0.1-0.3 s at the
         # default ctrl_dt) covers a finite difference and a little smoothing.
-        obs_history=0,
+        obs_history=20,
         reward_terms={
             # Dense guidance as a per-step gaussian on the temperature error:
             # reward = weight * exp(-(err / exp_scale)^2 / 2), i.e. `weight` at the
@@ -167,15 +184,15 @@ def default_config() -> config_dict.ConfigDict:
             # over a trajectory, so unlike `temperature` it cannot be farmed by
             # loitering and is worth at most `weight` over an entire episode. Swap it in
             # by replacing the "temperature" entry above with:
-            #   "progress": {
-            #       "weight": 20.0,
-            #       # "linear"   -> phi = 1 - err/max_err: constant-magnitude guidance.
-            #       # "gaussian" -> phi = exp(-(err/exp_scale)^2/2): peaks near the goal,
-            #       #               weakest where a lost worm needs it most.
-            #       "mode": "linear",
-            #       "max_err": 0.0,  # 0 = auto (max reachable error, per episode)
-            #       "exp_scale": 2.5,  # only used by mode="gaussian"
-            #   },
+            "progress": {
+                "weight": 0.0,
+                # "linear"   -> phi = 1 - err/max_err: constant-magnitude guidance.
+                # "gaussian" -> phi = exp(-(err/exp_scale)^2/2): peaks near the goal,
+                #               weakest where a lost worm needs it most.
+                "mode": "linear",
+                "max_err": 0.0,  # 0 = auto (max reachable error, per episode)
+                "exp_scale": 2.5,  # only used by mode="gaussian"
+            },
             # If you do, drop reached_setpoint back to ~30 (just above the progress
             # weight) -- see the ordering note below.
             # Graded cost for sitting outside the thermal tolerance band (see
@@ -300,6 +317,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
 
         # Spawn at the origin facing +x; the planar (x, y) start is set in reset() by
         # writing the root slide-joint qpos (see _set_root_xy).
+        print(f"Worm will be initialized between {list(zip(self.config.init_x.values(), self.config.init_y.values()))}")
         self.add_worm(
             torque_actuators=self._config.torque_actuators,
             rescale_factor=self._config.rescale_factor,
@@ -422,7 +440,52 @@ class Thermotaxis(celegans_base.CelegansEnv):
             + 1
         )
 
+        # Resolve (and validate) the planar start intervals once, here: they are static
+        # config, so the fixed-vs-sampled branch is decided at trace time rather than
+        # per step. Cached as plain floats so reset() never touches the ConfigDict.
+        start_lx, start_ly = self._region_extent()
+        self._init_x = self._start_interval(self._config.init_x, "init_x", start_lx)
+        self._init_y = self._start_interval(self._config.init_y, "init_y", start_ly)
+
     # ----------------------------------------------------------------- helpers
+    @staticmethod
+    def _start_interval(spec: Any, name: str, extent: float) -> tuple:
+        """Validate one planar start interval and return it as ``(low, high)`` floats.
+
+        ``spec`` is a mapping with ``low`` / ``high`` keys; ``low == high`` means a
+        deterministic start at that coordinate. Only *warns* when the interval can put
+        the worm outside the thermal region -- starting on or just past the plate edge
+        is legal (the field is clamped there, and ``out_of_bounds`` needs every segment
+        outside by default), just rarely what was meant.
+        """
+        try:
+            low, high = float(spec["low"]), float(spec["high"])
+        except (TypeError, KeyError, IndexError, ValueError) as exc:
+            raise ValueError(
+                f"{name} must be a mapping with 'low' and 'high' scalar keys; "
+                f"got {spec!r}."
+            ) from exc
+        if low > high:
+            raise ValueError(f"{name} has low ({low}) > high ({high}).")
+        if max(abs(low), abs(high)) > extent:
+            warnings.warn(
+                f"{name}=[{low}, {high}] can start the worm outside the thermal "
+                f"region (half-extent {extent}), where the temperature field is flat."
+            )
+        return low, high
+
+    @staticmethod
+    def _sample_start(interval: tuple, key: jax.Array) -> jp.ndarray:
+        """Draw one start coordinate: ``U(low, high)``, or the constant if they match.
+
+        The equality test is on static config, so a deterministic coordinate compiles
+        to a constant and consumes no randomness.
+        """
+        low, high = interval
+        if low == high:
+            return jp.asarray(low, dtype=jp.float32)
+        return jax.random.uniform(key, (), minval=low, maxval=high)
+
     def _region_extent(self) -> tuple:
         """Concrete thermal-region half-extents (Lx, Ly) from ``gradient_cfg.arena_size``.
 
@@ -530,9 +593,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         under = jp.maximum((info["setpoint"] - cold) - temp, 0.0) / cold
         return over + under
 
-    def _sense_temperature(
-        self, data: mjx.Data, info: Mapping[str, Any]
-    ) -> jp.ndarray:
+    def _sense_temperature(self, data: mjx.Data, info: Mapping[str, Any]) -> jp.ndarray:
         """The temperature readings the agent observes, most recent first.
 
         Returns shape ``(obs_history + 1,)``. Element 0 is the current reading -- the
@@ -557,16 +618,28 @@ class Thermotaxis(celegans_base.CelegansEnv):
         return info["temp_history"][read_idx]
 
     def _init_info(self, rng: jax.Array) -> Dict[str, Any]:
-        """Build the per-episode ``info`` dict (gradient, setpoint, buffers, rng)."""
+        """Build the per-episode ``info`` dict (gradient, setpoint, start, buffers, rng).
+
+        The planar start is drawn here, once per episode, from the ``init_x`` /
+        ``init_y`` intervals. It gets its own keys, split off the obs-noise stream so
+        the gradient and noise keys are bit-identical to what they were before the start
+        was randomized -- and so the start stays independent of the gradient sampling,
+        which matters as soon as the setpoint is randomized too (otherwise where the
+        worm spawns would correlate with where it has to get to).
+        """
         grad_key, stream_key = jax.random.split(rng)
         stream_key, noise_key = jax.random.split(stream_key)
+        stream_key, x_key, y_key = jax.random.split(stream_key, 3)
 
         shape_id, params, setpoint = Gradient.make_gradient(
             grad_key, **self._config.gradient_cfg.to_dict()
         )
-        start_xy = jp.array(
-            [self._config.init_x, self._config.init_y], dtype=jp.float32
-        )
+        start_xy = jp.stack(
+            [
+                self._sample_start(self._init_x, x_key),
+                self._sample_start(self._init_y, y_key),
+            ]
+        ).astype(jp.float32)
         return {
             "start_xy": start_xy,
             "setpoint": setpoint,
@@ -612,6 +685,12 @@ class Thermotaxis(celegans_base.CelegansEnv):
             naconmax=self._config.naconmax,
             njmax=self._config.njmax,
         )
+        # Place the worm at this episode's start by writing the planar root slide
+        # joints. With scalar init_x/init_y at 0 this reproduces the model's own origin
+        # spawn exactly; with bounds it is where the uniform sample landed.
+        # NOTE: _set_root_xy ends in mjx.forward, which is required either way --
+        # mjx.make_data does not populate xpos/xmat, so without it every position read
+        # below (sensor, centroid, origin, proprioception) would see zeros.
         data = self._set_root_xy(data, info["start_xy"][0], info["start_xy"][1])
 
         # Prefill the ring buffer (delay + history) and settle the sensor at the initial
@@ -704,7 +783,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
             done=done.astype(float),
         )
 
-    def _get_obs(self, data: mjx.Data, info: Mapping[str, Any]) -> collections.OrderedDict:
+    def _get_obs(
+        self, data: mjx.Data, info: Mapping[str, Any]
+    ) -> collections.OrderedDict:
         """Observation: exteroceptive temperature + interoceptive dose, plus proprioception.
 
         ``task_obs`` is ``[prev_action, kinematic_sensors, origin, T_t - setpoint, ...,
@@ -754,9 +835,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 # self._get_touch_sensors(data),
                 self._get_origin(data),
                 self._sense_temperature(data, info) - info["setpoint"],
-                jp.reshape(
-                    info["dose"] / float(self._config.thermal.dose_scale), (1,)
-                ),
+                jp.reshape(info["dose"] / float(self._config.thermal.dose_scale), (1,)),
             ]
         )
         obs = collections.OrderedDict(
@@ -814,9 +893,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
             - self._proximity(info["prev_err"], scale, mode, exp_scale)
         )
         metrics["rewards/progress"] = metrics["rewards/progress/per_step"] = reward
-        metrics["magnitudes/temp_error"] = metrics[
-            "magnitudes/temp_error/per_step"
-        ] = err
+        metrics["magnitudes/temp_error"] = metrics["magnitudes/temp_error/per_step"] = (
+            err
+        )
         return reward
 
     @_registry.reward("thermal_stress")
@@ -830,7 +909,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
         """
         stress = self._thermal_stress(data, info)
         cost = -weight * stress
-        metrics["costs/thermal_stress"] = metrics["costs/thermal_stress/per_step"] = cost
+        metrics["costs/thermal_stress"] = metrics["costs/thermal_stress/per_step"] = (
+            cost
+        )
         metrics["magnitudes/thermal_stress"] = metrics[
             "magnitudes/thermal_stress/per_step"
         ] = stress
@@ -861,9 +942,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
         metrics["rewards/temperature"] = metrics["rewards/temperature/per_step"] = (
             reward
         )
-        metrics["magnitudes/temp_error"] = metrics[
-            "magnitudes/temp_error/per_step"
-        ] = err
+        metrics["magnitudes/temp_error"] = metrics["magnitudes/temp_error/per_step"] = (
+            err
+        )
         return reward
 
     @_registry.reward("termination_bonus")
@@ -1104,9 +1185,16 @@ class Thermotaxis(celegans_base.CelegansEnv):
             cv2.rectangle(panel, (0, 0), (panel_w, panel_h), (0, 0, 0), -1)
             frame = cv2.addWeighted(panel, 0.5, frame, 0.5, 0)
             for j, line in enumerate(lines):
-                cv2.putText(frame, line, (8, 24 + j * line_h),
-                            cv2.FONT_HERSHEY_SIMPLEX, fs, (255, 255, 255), th,
-                            cv2.LINE_AA)
+                cv2.putText(
+                    frame,
+                    line,
+                    (8, 24 + j * line_h),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    fs,
+                    (255, 255, 255),
+                    th,
+                    cv2.LINE_AA,
+                )
             return frame
         except ImportError:
             pass
@@ -1247,9 +1335,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         # Resolve camera(s). Passing a list renders each view and tiles them
         # horizontally (e.g. ["overhead", "track-worm"] for arena + zoomed gait).
         cam_specs = list(camera) if isinstance(camera, (list, tuple)) else [camera]
-        resolved_cams = [
-            self._resolve_camera(c, arena_lx, arena_ly) for c in cam_specs
-        ]
+        resolved_cams = [self._resolve_camera(c, arena_lx, arena_ly) for c in cam_specs]
 
         def field_temp(xy: np.ndarray) -> float:
             """Sensed temperature (region-clamped, as the env reads it)."""
@@ -1370,13 +1456,17 @@ class Thermotaxis(celegans_base.CelegansEnv):
             trajectory, height=height, width=traj_width, annotate=True
         )
         gait_frames = self.render(
-            trajectory, height=height, width=gait_width, camera=gait_camera,
-            overlay_gradient=gait_overlay, grid_resolution=gait_grid_resolution,
-            annotate=False, show_markers=False,
+            trajectory,
+            height=height,
+            width=gait_width,
+            camera=gait_camera,
+            overlay_gradient=gait_overlay,
+            grid_resolution=gait_grid_resolution,
+            annotate=False,
+            show_markers=False,
         )
         combined = [
-            np.concatenate([t, g], axis=1)
-            for t, g in zip(traj_frames, gait_frames)
+            np.concatenate([t, g], axis=1) for t, g in zip(traj_frames, gait_frames)
         ]
 
         if vid_path is not None:
@@ -1422,6 +1512,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
             List of rendered RGB frames (HxWx3 uint8).
         """
         import matplotlib
+
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
         from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -1453,16 +1544,19 @@ class Thermotaxis(celegans_base.CelegansEnv):
 
         cmap = LinearSegmentedColormap.from_list(
             "thermo",
-            [(0.0, "#285fd7"), (0.42, "#3a66d2"), (0.5, "#8a4f9e"),
-             (0.58, "#d24a52"), (1.0, "#d72d37")],
+            [
+                (0.0, "#285fd7"),
+                (0.42, "#3a66d2"),
+                (0.5, "#8a4f9e"),
+                (0.58, "#d24a52"),
+                (1.0, "#d72d37"),
+            ],
         )
 
         # Plot the head (sensing point) trajectory -- that's what reads the gradient,
         # and for a real gait it shows the head's side-to-side sweep.
         head_bid = self.mj_model.body(f"{self._config.sensor_body}{self.suffix}").id
-        wpos = np.array(
-            [np.asarray(s.data.xpos)[head_bid, :2] for s in trajectory]
-        )
+        wpos = np.array([np.asarray(s.data.xpos)[head_bid, :2] for s in trajectory])
 
         term_names = list(self.config.termination_criteria.keys())
         dpi = 100
@@ -1473,16 +1567,41 @@ class Thermotaxis(celegans_base.CelegansEnv):
             fig = plt.figure(figsize=(width / dpi, height / dpi), dpi=dpi)
             ax = fig.add_subplot(111)
             im = ax.imshow(
-                field, origin="lower", extent=[-arena_lx, arena_lx, -arena_ly, arena_ly],
-                cmap=cmap, vmin=fvmin, vmax=fvmax, aspect="equal",
+                field,
+                origin="lower",
+                extent=[-arena_lx, arena_lx, -arena_ly, arena_ly],
+                cmap=cmap,
+                vmin=fvmin,
+                vmax=fvmax,
+                aspect="equal",
             )
-            ax.contour(cgx, cgy, field, levels=[setpoint], colors="lime",
-                       linewidths=1.2, linestyles="--")
-            ax.plot(setpoint_loc[0], setpoint_loc[1], marker="*", color="lime",
-                    markersize=13, markeredgecolor="black", markeredgewidth=0.6)
+            ax.contour(
+                cgx,
+                cgy,
+                field,
+                levels=[setpoint],
+                colors="lime",
+                linewidths=1.2,
+                linestyles="--",
+            )
+            ax.plot(
+                setpoint_loc[0],
+                setpoint_loc[1],
+                marker="*",
+                color="lime",
+                markersize=13,
+                markeredgecolor="black",
+                markeredgewidth=0.6,
+            )
             if show_trail and i > 0:
-                ax.plot(wpos[: i + 1, 0], wpos[: i + 1, 1], "--", color="black",
-                        lw=1.2, alpha=0.7)
+                ax.plot(
+                    wpos[: i + 1, 0],
+                    wpos[: i + 1, 1],
+                    "--",
+                    color="black",
+                    lw=1.2,
+                    alpha=0.7,
+                )
             ax.plot(wpos[i, 0], wpos[i, 1], "o", color="black", markersize=point_size)
             ax.set_xlim(-arena_lx, arena_lx)
             ax.set_ylim(-arena_ly, arena_ly)
@@ -1492,8 +1611,10 @@ class Thermotaxis(celegans_base.CelegansEnv):
             if annotate:
                 temp = float(self._temperature_at(jp.asarray(wpos[i]), state.info))
                 fired = [
-                    nm for nm in term_names
-                    if float(np.asarray(state.metrics.get(f"terminations/{nm}", 0.0))) > 0
+                    nm
+                    for nm in term_names
+                    if float(np.asarray(state.metrics.get(f"terminations/{nm}", 0.0)))
+                    > 0
                 ]
                 ax.set_title(
                     f"step {i}   T={temp:.2f}/{setpoint:.2f}   "
