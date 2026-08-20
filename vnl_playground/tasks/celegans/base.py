@@ -259,12 +259,10 @@ class CelegansEnv(mjx_env.MjxEnv):
                 **free_body_rot_config,
             )
 
-        print(f"Adding contacts between floor and worm {contact_geom}s")
         for body_name in self.body_names:
             body = worm.body(f"{body_name}{suffix}")
             for geom in body.geoms:
                 if geom.type == contact_geom:
-                    print(f"Adding contacts between floor and {geom.name}")
                     self._spec.add_pair(
                         name=f"{body_name}_floor",
                         geomname1=geom.name,
@@ -275,8 +273,6 @@ class CelegansEnv(mjx_env.MjxEnv):
                         solref=solref,
                         solreffriction=solreffriction,
                     )
-                else:
-                    print(f"{geom.name} is a {geom.type} not a {contact_geom}")
         if muscle_config is not None:
             for muscle in worm.actuators:
                 for key, value in muscle_config.items():
