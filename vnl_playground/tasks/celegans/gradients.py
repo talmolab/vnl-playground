@@ -5,27 +5,34 @@ field must be evaluated every simulation step on *traced* positions and may diff
 per vmapped parallel environment, so a field cannot be stored as a Python object in
 ``mjx_env.State.info`` (info must be a pytree of arrays). Instead:
 
-- :meth:`Gradient.make_gradient` (called once at ``reset``) resolves a gradient
-  *type* and its parameters into a fixed-length array ``params`` plus an integer
-  ``shape_id``. Both are stored in ``info``.
+- :meth:`Gradient.make_gradient` (called once at ``reset``) packs a shape's parameters
+  into a fixed-length array ``params``, which is stored in ``info`` alongside the
+  integer ``shape_id`` naming the shape.
 - :meth:`Gradient.evaluate` (called every step) is a pure function that
   ``jax.lax.switch`` es on ``shape_id`` to the right per-type evaluator.
 
-Convention: any argument passed as a length-2 iterable of scalars is treated as
-``[low, high]`` bounds for a uniform sample; a plain scalar is used as-is. This is
-applied at the *leaf* level, so coordinate arguments like ``setpoint_loc`` are
-``(x, y)`` pairs whose elements each follow the rule
-(``setpoint_loc=(5.0, 0.0)`` -> fixed point; ``setpoint_loc=([3, 7], 0.0)`` ->
-``x ~ U(3, 7)``, ``y = 0``). The rule itself lives in
-:func:`vnl_playground.tasks.utils.sample_bounds`, shared with the other tasks.
+A field describes the *plate*, not the agent: it is pinned to the arena by its physical
+parameters (``min_temp`` / ``max_temp`` over ``arena_lx`` / ``arena_ly``, plus a source
+location for radial shapes) and knows nothing about the setpoint. The setpoint is a
+property of the *worm* (its preferred cultivation temperature), lives in the task
+config, and the goal it implies -- the level set ``T = setpoint`` -- is *derived*
+from the field by :meth:`Gradient.setpoint_xy` rather than configured. So a linear
+field's target is the isotherm ``x = x*``, and a gaussian field's target is a *ring*
+of radius ``r*`` about the source; in both cases moving the setpoint moves the goal.
+
+This module does **no sampling**. Every parameter arrives as a concrete scalar that the
+environment already drew from its own config intervals, so `reset` is the single place
+per episode where randomness is consumed and this file stays a pure
+parameters-to-field mapping: same inputs, same field, no key threading. The one place a
+key still appears is :meth:`Gradient.sample_shape_id`, which picks among field *shapes*
+-- a discrete choice over this registry, so it belongs here rather than in the env --
+and even that takes the key explicitly rather than owning a stream.
 """
 
 from typing import Any, List, Sequence, Tuple
 
 import jax
 import jax.numpy as jp
-
-from vnl_playground.tasks.utils import sample_bounds
 
 # Width of the (padded) parameter vector stored in ``info``. Must be >= the number
 # of parameters any single gradient type packs.
@@ -44,8 +51,9 @@ class Gradient:
 
     ``TYPES`` is the ordered registry of implemented field shapes; a field's index
     into this tuple is its ``shape_id``. Add a new shape by implementing a
-    ``_build_<name>`` / ``_eval_<name>`` pair and appending ``<name>`` to ``TYPES``
-    (and to the branch lists in :meth:`_build` / :meth:`evaluate`).
+    ``_build_<name>`` / ``_eval_<name>`` / ``_setpoint_xy_<name>`` triple and
+    appending ``<name>`` to ``TYPES`` (and to the branch lists in :meth:`_build`,
+    :meth:`evaluate` and :meth:`setpoint_xy`).
     """
 
     TYPES: Tuple[str, ...] = ("linear", "gaussian")
@@ -54,71 +62,72 @@ class Gradient:
     @classmethod
     def make_gradient(
         cls,
-        rng: jax.Array,
+        shape_id: jp.ndarray,
         *,
-        gradient_type: Any = "linear",
-        setpoint: Any,
-        setpoint_loc: Sequence[Any],
-        min_temp: Any,
-        max_temp: Any,
-        arena_size: Sequence[Any],
-        **type_kwargs: Any,
-    ) -> Tuple[jp.ndarray, jp.ndarray, jp.ndarray]:
-        """Resolve a gradient type + parameters for one episode.
+        min_temp: jp.ndarray,
+        max_temp: jp.ndarray,
+        arena_lx: jp.ndarray,
+        arena_ly: jp.ndarray,
+        source_x: jp.ndarray,
+        source_y: jp.ndarray,
+        source_sigma: jp.ndarray,
+    ) -> jp.ndarray:
+        """Pack one episode's field parameters for the shape ``shape_id``.
+
+        Pure: every argument is a concrete scalar the caller has already drawn (see the
+        module docstring), so this is a deterministic parameters-to-``params`` mapping
+        with no key and no randomness. The argument names are exactly the environment's
+        config keys, so the env can pass its draws through by keyword.
 
         Args:
-            rng: Random key (consumed for iterable-bound sampling and, when the type
-                set has >1 candidate, for random type selection).
-            gradient_type: ``str`` in :attr:`TYPES`, a ``list``/``tuple`` of such
-                strings to choose from at random, ``"random"`` to choose from all
-                implemented types, or ``None`` -> ``"linear"``.
-            setpoint: Target temperature *at* ``setpoint_loc`` (scalar or bounds).
-            setpoint_loc: ``(x, y)`` anchor location (each element scalar or bounds).
-            min_temp, max_temp: Temperature range controlling gradient steepness
-                (scalar or bounds).
-            arena_size: ``(Lx, Ly)`` arena half-extents (each element scalar or bounds).
-            **type_kwargs: Extra per-type params, e.g. ``sigma`` for gaussian.
+            shape_id: int32 index into :attr:`TYPES`, e.g. from :meth:`sample_shape_id`.
+            min_temp, max_temp: The plate's temperature range, and the only control on
+                gradient steepness. Both shapes are pinned to these: ``linear`` runs
+                ``min_temp`` at ``x = -arena_lx`` to ``max_temp`` at ``x = +arena_lx``,
+                and ``gaussian`` peaks at ``max_temp`` on the source and decays to
+                ``min_temp`` far from it.
+            arena_lx, arena_ly: Arena half-extents.
+            source_x, source_y: Heat-source location for radial shapes. Unused by
+                ``linear``, which has no source -- its field is fixed by the plate's
+                extent and temperature range alone.
+            source_sigma: Width of the radial falloff (gaussian only).
 
         Returns:
-            ``(shape_id, params, setpoint_value)`` where ``shape_id`` is an int32
-            scalar indexing :attr:`TYPES`, ``params`` is a ``(_PARAM_WIDTH,)`` float
-            array, and ``setpoint_value`` is the resolved target temperature.
+            The ``(_PARAM_WIDTH,)`` float parameter vector for this field. The plate
+            *extent* is deliberately not packed in and not returned: it is the plate's
+            boundary rather than a term in ``T(xy)``, and the caller already holds the
+            values it passed in. The setpoint is absent for a different reason -- it
+            belongs to the worm, not the plate.
         """
-        candidates = cls._candidate_types(gradient_type)
-
-        keys = jax.random.split(rng, 9)
-        setpoint_v = sample_bounds(setpoint, keys[0])
-        lx = sample_bounds(setpoint_loc[0], keys[1])
-        ly = sample_bounds(setpoint_loc[1], keys[2])
-        min_t = sample_bounds(min_temp, keys[3])
-        max_t = sample_bounds(max_temp, keys[4])
-        arena_lx = sample_bounds(arena_size[0], keys[5])
-        arena_ly = sample_bounds(arena_size[1], keys[6])
-        sigma = sample_bounds(type_kwargs.get("sigma", 3.0), keys[7])
-
-        build_args = dict(
-            setpoint=setpoint_v,
-            lx=lx,
-            ly=ly,
-            min_temp=min_t,
-            max_temp=max_t,
-            Lx=arena_lx,
-            Ly=arena_ly,
-            sigma=sigma,
+        return cls._build(
+            shape_id,
+            dict(
+                min_temp=min_temp,
+                max_temp=max_temp,
+                arena_lx=arena_lx,
+                arena_ly=arena_ly,
+                source_x=source_x,
+                source_y=source_y,
+                source_sigma=source_sigma,
+            ),
         )
 
+    @classmethod
+    def sample_shape_id(cls, candidates: List[str], key: jax.Array) -> jp.ndarray:
+        """Pick one of ``candidates`` (from :meth:`candidate_types`) as an int32 id.
+
+        The only randomness left in this module, because choosing among field *shapes*
+        is a choice over :attr:`TYPES` and so belongs with the registry. A single
+        candidate resolves to a constant and consumes no randomness.
+        """
         cand_ids = [cls.TYPES.index(t) for t in candidates]
         if len(cand_ids) == 1:
-            shape_id = jp.asarray(cand_ids[0], dtype=jp.int32)
-        else:
-            local_idx = jax.random.randint(keys[8], (), 0, len(cand_ids))
-            shape_id = jp.asarray(cand_ids, dtype=jp.int32)[local_idx]
-
-        params = cls._build(shape_id, build_args)
-        return shape_id, params, setpoint_v
+            return jp.asarray(cand_ids[0], dtype=jp.int32)
+        local_idx = jax.random.randint(key, (), 0, len(cand_ids))
+        return jp.asarray(cand_ids, dtype=jp.int32)[local_idx]
 
     @classmethod
-    def _candidate_types(cls, gradient_type: Any) -> List[str]:
+    def candidate_types(cls, gradient_type: Any) -> List[str]:
         """Resolve ``gradient_type`` (str/list/"random"/None) to a candidate list."""
         if gradient_type is None:
             return ["linear"]
@@ -154,50 +163,113 @@ class Gradient:
             shape_id, [cls._eval_linear, cls._eval_gaussian], params, xy
         )
 
+    @classmethod
+    def setpoint_xy(
+        cls, shape_id: jp.ndarray, params: jp.ndarray, setpoint: jp.ndarray
+    ) -> jp.ndarray:
+        """A representative point on the ``T = setpoint`` level set of this field.
+
+        The *goal* is the whole level set -- an isotherm line for ``linear``, a ring
+        about the source for ``gaussian`` -- and the task scores temperature error, so
+        nothing in the environment needs a single goal point. This is a diagnostic:
+        rendering marks it, and it is the natural way to ask "where does this setpoint
+        put the target on this plate?".
+
+        Each shape returns the point on its level set nearest the field's own
+        reference (the plate centre for ``linear``, the source for ``gaussian``). If
+        the setpoint is off the field's range the level set is empty and the returned
+        point is clamped to the nearest achievable one, so this never yields NaN.
+        """
+        return jax.lax.switch(
+            shape_id,
+            [cls._setpoint_xy_linear, cls._setpoint_xy_gaussian],
+            params,
+            setpoint,
+        )
+
     # --------------------------------------------------------------- linear field
     @staticmethod
-    def _build_linear(setpoint, lx, ly, min_temp, max_temp, Lx, Ly, sigma):
-        """Pack params for a planar gradient anchored at ``setpoint`` on ``(lx, ly)``.
+    def _build_linear(
+        min_temp, max_temp, arena_lx, arena_ly, source_x, source_y, source_sigma
+    ):
+        """Pack params for a planar gradient pinned to the plate's temperature range.
 
-        v1 gradient points along +x with slope ``(max - min) / (2*Lx)``.
+        ``T(-Lx) = min_temp`` and ``T(+Lx) = max_temp``, so the slope
+        ``(max - min) / (2*Lx)`` and the mid-plate temperature between them fix the
+        field completely -- a linear plate has no source and no anchor to place. v1
+        points along +x (``gy = 0``).
         """
-        del Ly, sigma
-        gx = (max_temp - min_temp) / (2.0 * Lx)
+        del arena_ly, source_x, source_y, source_sigma
+        gx = (max_temp - min_temp) / (2.0 * arena_lx)
         gy = jp.asarray(0.0, dtype=jp.float32)
-        return _pack([setpoint, lx, ly, gx, gy])
+        t_mid = 0.5 * (min_temp + max_temp)
+        return _pack([t_mid, gx, gy])
 
     @staticmethod
     def _eval_linear(params, xy):
-        setpoint, lx, ly, gx, gy = (
-            params[0],
-            params[1],
-            params[2],
-            params[3],
-            params[4],
-        )
-        return setpoint + gx * (xy[0] - lx) + gy * (xy[1] - ly)
+        t_mid, gx, gy = params[0], params[1], params[2]
+        return t_mid + gx * xy[0] + gy * xy[1]
+
+    @staticmethod
+    def _setpoint_xy_linear(params, setpoint):
+        """Point on the ``T = setpoint`` isotherm nearest the plate centre.
+
+        ``T = t_mid + g . xy``, so the isotherm is the line perpendicular to ``g``
+        through ``g * (setpoint - t_mid) / |g|^2``, which is that nearest point.
+        """
+        t_mid, gx, gy = params[0], params[1], params[2]
+        g = jp.stack([gx, gy])
+        g2 = jp.maximum(jp.sum(g**2), 1e-12)  # guard a degenerate flat field
+        return g * ((setpoint - t_mid) / g2)
 
     # ------------------------------------------------------------- gaussian field
     @staticmethod
-    def _build_gaussian(setpoint, lx, ly, min_temp, max_temp, Lx, Ly, sigma):
-        """Pack params for a radial peak of value ``setpoint`` at ``(lx, ly)``.
+    def _build_gaussian(
+        min_temp, max_temp, arena_lx, arena_ly, source_x, source_y, source_sigma
+    ):
+        """Pack params for a radial heat source of peak ``max_temp`` at ``(sx, sy)``.
 
-        Decays to ``min_temp`` far away with width ``sigma``. ``max_temp`` unused.
+        Decays to ``min_temp`` far away with width ``sigma``, so -- as for ``linear``
+        -- the plate's temperature range is exactly ``[min_temp, max_temp]`` and the
+        setpoint selects an iso-temperature *ring* around the source rather than the
+        source itself.
         """
-        del max_temp, Lx, Ly
-        return _pack([setpoint, lx, ly, min_temp, sigma])
+        del arena_lx, arena_ly
+        return _pack([min_temp, max_temp, source_x, source_y, source_sigma])
 
     @staticmethod
     def _eval_gaussian(params, xy):
-        setpoint, lx, ly, min_temp, sigma = (
+        min_temp, max_temp, sx, sy, sigma = (
             params[0],
             params[1],
             params[2],
             params[3],
             params[4],
         )
-        r2 = (xy[0] - lx) ** 2 + (xy[1] - ly) ** 2
-        return min_temp + (setpoint - min_temp) * jp.exp(-r2 / (2.0 * sigma**2))
+        r2 = (xy[0] - sx) ** 2 + (xy[1] - sy) ** 2
+        return min_temp + (max_temp - min_temp) * jp.exp(-r2 / (2.0 * sigma**2))
+
+    @staticmethod
+    def _setpoint_xy_gaussian(params, setpoint):
+        """A point on the iso-``setpoint`` ring, at radius ``r*`` due +x of the source.
+
+        Inverting the gaussian gives ``r* = sigma * sqrt(2 * ln((max - min) /
+        (setpoint - min)))``: the peak (``setpoint = max``) collapses the ring to the
+        source, and colder setpoints push it outward, diverging as the setpoint
+        approaches ``min_temp``. The fraction is clipped so a setpoint above the peak
+        gives ``r* = 0`` and one at/below ``min_temp`` saturates instead of diverging.
+        """
+        min_temp, max_temp, sx, sy, sigma = (
+            params[0],
+            params[1],
+            params[2],
+            params[3],
+            params[4],
+        )
+        span = jp.maximum(max_temp - min_temp, 1e-12)
+        frac = jp.clip((setpoint - min_temp) / span, 1e-6, 1.0)
+        r = sigma * jp.sqrt(2.0 * jp.maximum(-jp.log(frac), 0.0))
+        return jp.stack([sx + r, sy])
 
 
 class GridField:

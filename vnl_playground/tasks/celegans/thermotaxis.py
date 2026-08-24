@@ -25,16 +25,36 @@ resting height and every proprioceptive input are identical to the other C. eleg
 tasks; the worm cannot fall off, hence the planar out-of-bounds termination rather
 than a z-threshold one.
 
-Defaults are deterministic: a fixed start at the origin facing +x, a fixed setpoint
-anchored on the right, and a linear left->right gradient the worm traverses. Per-episode
-randomization is opt-in and driven entirely by the key passed to ``reset``, so it works
-under vmap. The planar start is a ``low``/``high`` interval per axis (``init_x`` /
-``init_y``) and the initial heading is one more such interval in radians
-(``init_rot``), each uniform-sampled unless its two ends are equal; every gradient parameter
-(``gradient_cfg``: setpoint, anchor, temperature range, extent) follows the separate
-leaf convention of :mod:`vnl_playground.tasks.celegans.gradients`, where a length-2
-iterable is ``[low, high]`` bounds, and ``gradient_type`` takes a list to randomize the
-field shape.
+The plate and the worm are configured separately, and the goal falls out of the two.
+The plate parameters describe its *physics* only -- temperature range, extent,
+shape and (for radial shapes) heat-source location -- while ``setpoint`` is a property
+of the *worm*, its preferred cultivation temperature. The target is then the level set
+``T = setpoint``, derived from the field rather than configured: an isotherm line on a
+linear plate, a ring around the source on a gaussian one. So raising the setpoint on a
+left->right plate moves the goal to the right, and there is no separate "goal location"
+knob that could contradict the field.
+
+Defaults are deterministic: a fixed start at the origin facing +x, a fixed setpoint, and
+a linear left->right gradient the worm traverses. Per-episode randomization is opt-in and
+driven entirely by the key passed to ``reset``, so it works under vmap.
+
+One convention covers all of it, with no exceptions: **a scalar in the config is always
+deterministic, and anything randomizable is a ``{"low", "high"}`` interval** -- uniform
+per episode, with ``low == high`` the deterministic case (which consumes no randomness
+and compiles to a constant). The knobs sit flat next to each other, the worm's and the
+plate's alike: the planar start is one interval per axis (``init_x`` / ``init_y``), the
+heading one more in radians (``init_rot``), the worm's setpoint one more in degrees
+(``setpoint``), and the plate contributes ``min_temp`` / ``max_temp``, ``arena_lx`` /
+``arena_ly``, ``source_x`` / ``source_y`` and ``source_sigma``. Coordinates are two
+named intervals rather than an ``(x, y)`` pair precisely so the rule stays exact -- a
+bare ``(2.0, 2.0)`` could be read as either a point or a pair of bounds. The one
+differently-shaped knob is ``gradient_type``, a discrete choice, which takes a list to
+randomize the field shape.
+
+All of it is drawn in one place: :meth:`Thermotaxis._init_info`, called from ``reset``,
+samples every interval and hands :func:`Gradient.make_gradient` concrete numbers. The
+field factory does no sampling of its own, so there is exactly one sampler per episode
+and the gradient module stays a pure parameters-to-field mapping.
 """
 
 import collections
@@ -53,7 +73,6 @@ from vnl_playground.tasks.celegans import base as celegans_base
 from vnl_playground.tasks.celegans.gradients import Gradient
 from vnl_playground.tasks.reward_registry import RewardRegistry
 from vnl_playground.tasks.utils import (
-    is_bounds,
     resolve_interval,
     sample_interval,
     sample_intervals,
@@ -63,6 +82,21 @@ _registry = RewardRegistry()
 
 # Name of the texture + material the renderer bakes the thermal field into.
 _FIELD_MATERIAL = "thermal_field"
+
+# The env config keys that describe the plate, in the order `reset` draws them. Each is
+# a low/high interval and each is passed to `Gradient.make_gradient` by this same name,
+# so adding a field parameter means adding it to the config, to `make_gradient`'s
+# signature and to this tuple -- no other wiring. `gradient_type` is deliberately absent:
+# it is a discrete choice over shapes, not an interval, and is drawn separately.
+_GRADIENT_PARAMS = (
+    "min_temp",
+    "max_temp",
+    "arena_lx",
+    "arena_ly",
+    "source_x",
+    "source_y",
+    "source_sigma",
+)
 
 
 def default_config() -> config_dict.ConfigDict:
@@ -79,10 +113,10 @@ def default_config() -> config_dict.ConfigDict:
         # while the default below is the fixed origin start. The intervals are checked
         # against the thermal region at construction.
         #
-        # The worm starts cold at the default because the setpoint is anchored to the
-        # right (`gradient_cfg.setpoint_loc`): the body spawns ~0.05 cm behind the root
-        # joint coordinate, so a start at x=0 gives a 1.05 cm traverse to
-        # setpoint_loc.x = 1.0.
+        # The worm starts cold at the default because the default setpoint (22.5) sits
+        # above the mid-plate temperature (20.0), putting its isotherm at x = 1.0: the
+        # body spawns ~0.05 cm behind the root joint coordinate, so a start at x=0 gives
+        # a 1.05 cm traverse to it.
         #
         # Randomizing the start randomizes the start error too, and the `temperature`
         # reward's exp_scale is tuned against that error (~start error / 1.4, see the
@@ -111,18 +145,72 @@ def default_config() -> config_dict.ConfigDict:
         # is an order of magnitude below what widening init_x does, so it does not by
         # itself call for an exp_scale retune.
         init_rot={"low": 0.0, "high": 0.0},
-        # kwargs for Gradient.make_gradient; any iterable leaf is [low, high] bounds
-        gradient_cfg=dict(
-            gradient_type="linear",  # str | list[str] | "random"; default linear
-            setpoint=23.0,  # target temp AT setpoint_loc
-            setpoint_loc=(1.0, 0.0),  # (x, y) anchor; each element scalar or [lo, hi]
-            min_temp=15.0,
-            max_temp=25.0,
-            # (Lx, Ly) half-extents of the *thermal region*, a subregion of the
-            # (effectively infinite) arena plane. The gradient is only defined here;
-            # outside, the temperature is held at the value on the region boundary.
-            arena_size=(2.0, 2.0),
-        ),
+        # The worm's preferred cultivation temperature, IN DEGREES. Same ``low``/``high``
+        # interval convention as init_x/init_y/init_rot (``low == high`` is deterministic
+        # and consumes no randomness).
+        #
+        # This is the ONLY control over where the worm has to go: the goal is the level
+        # set ``T = setpoint`` of whatever field the plate parameters describe, so the setpoint
+        # and the plate together *derive* the target rather than being configured against
+        # it (see the module docstring). On the default linear plate --
+        # T = 20 + 2.5 * x -- setpoint 22.5 puts the target isotherm at x = 1.0, and each
+        # degree moves it 0.4 cm right. `Gradient.setpoint_xy` does that inversion; the
+        # constructor prints the resolved target and warns if the setpoint interval leaves
+        # the plate's temperature range (a setpoint outside [min_temp, max_temp] has no
+        # isotherm on the plate, so the error saturates and the episode is unsolvable).
+        #
+        # Randomizing it is the second axis (after `init_rot`) that forces gradient
+        # *search*: with an interval spanning mid-plate the goal can land on either side
+        # of the start, so "go up-gradient" stops being a policy and the worm has to read
+        # the SIGN of the observed T - setpoint. Note it also randomizes the start error,
+        # which the `temperature` reward's exp_scale is tuned against (~mean start error
+        # / 1.4, see `reward_terms`) -- retune if you widen this much.
+        setpoint={"low": 22.5, "high": 22.5},
+        # ------------------------------------------------------------ the PLATE
+        # The plate's physics, flat alongside the worm's own knobs above and drawn the
+        # same way: `reset` samples each interval and hands `Gradient.make_gradient`
+        # concrete numbers, so the field factory does no sampling of its own and every
+        # random draw in an episode happens in one place. The names below are exactly
+        # `make_gradient`'s arguments; `_GRADIENT_PARAMS` lists them.
+        #
+        # Deliberately no goal location: min_temp/max_temp over arena_lx/arena_ly pin
+        # the field completely, and the target comes from `setpoint`.
+        gradient_type="linear",  # str | list[str] | "random"; default linear
+        # The plate's temperature range, and the only control on gradient steepness.
+        # Both shapes are pinned to it exactly: `linear` runs min_temp at x = -Lx to
+        # max_temp at x = +Lx (slope 2.5 C/cm at the defaults), and `gaussian` peaks at
+        # max_temp on the source, decaying to min_temp. Randomizing these randomizes the
+        # STEEPNESS (and so the start error the `temperature` reward's exp_scale is tuned
+        # against) without moving the target: the goal is the T = setpoint level set, and
+        # every draw still spans its own [min_temp, max_temp] over its own plate. The
+        # constructor checks the setpoint stays inside the drawn range.
+        min_temp={"low": 15.0, "high": 15.0},
+        max_temp={"low": 25.0, "high": 25.0},
+        # Half-extents of the *thermal region*, a subregion of the (effectively
+        # infinite) arena plane. The gradient is only defined here; outside, the
+        # temperature is held at the value on the region boundary.
+        #
+        # This is a genuine per-episode plate size, not just a slope knob: the sampled
+        # extent is stored in `info["region"]` and is what clamps the field, bounds the
+        # potential and decides `out_of_bounds`, so a smaller draw is a smaller plate
+        # with a steeper gradient rather than a steeper gradient ramping on past
+        # min/max_temp. Only the RENDERED floor and the model geometry use the static
+        # upper bound (they are built once, at construction), so a randomized extent
+        # renders as the largest plate with the episode's out-of-bounds boundary
+        # somewhere inside it.
+        arena_lx={"low": 2.0, "high": 2.0},
+        arena_ly={"low": 2.0, "high": 2.0},
+        # Heat-source location, for RADIAL shapes only -- `linear` has no source and
+        # ignores it.
+        source_x={"low": 0.0, "high": 0.0},
+        source_y={"low": 0.0, "high": 0.0},
+        # Width of the radial falloff, in cm (gaussian only). This sets the ring
+        # geometry: the iso-setpoint ring sits at
+        # r = source_sigma * sqrt(2 * ln((max - min) / (setpoint - min))), so it must be
+        # a fraction of the plate for the ring to fit on it -- 1.0 on a +/-2 cm plate
+        # spans the full range by the corners, while a value near the plate size leaves
+        # the field nearly flat and the gradient unreadably weak.
+        source_sigma={"low": 1.0, "high": 1.0},
         # Thermosensory body: C. elegans senses temperature at the head, so the
         # gradient is read at this body's position (not the mid-body root).
         sensor_body="torso1_body",
@@ -189,7 +277,7 @@ def default_config() -> config_dict.ConfigDict:
             # Measured start error on the default field is 2.625 C (the reward is scored
             # at the body centroid, which rests ~0.05 cm behind the root at spawn; the
             # nominal root figure is 2.5 = the 2.5 C/cm slope over the 1 cm
-            # init_x -> setpoint_loc traverse). That puts the slope optimum at ~1.86, and
+            # init_x -> isotherm traverse). That puts the slope optimum at ~1.86, and
             # 2.0 is within 1% of it:
             #     exp_scale   r(start)   slope(start)   r(plate edge, 6.25)
             #       2.5         0.576       0.242            0.044
@@ -204,7 +292,7 @@ def default_config() -> config_dict.ConfigDict:
             # per-step signal is ~0.0014 against a mean of 0.42, and it is what a
             # terminating success forfeits.
             #
-            # Retune if you change gradient steepness (min_temp/max_temp/arena_size) or
+            # Retune if you change gradient steepness (min_temp/max_temp/arena_lx) or
             # the start->setpoint distance: the rule is exp_scale ~= start error / 1.4.
             "temperature": {"weight": 1.0, "exp_scale": 2.0},
             # Alternative dense channel (registered, off by default): potential-based
@@ -264,7 +352,7 @@ def default_config() -> config_dict.ConfigDict:
             "reached_setpoint": {"epsilon": 0.5, "hold_steps": 20},
             # Left the thermal region. With require_all_bodies the episode only ends
             # once EVERY body segment is outside |x| > Lx + margin / |y| > Ly + margin
-            # (with (Lx, Ly) = gradient_cfg.arena_size), so a worm hanging half off the
+            # (with (Lx, Ly) = this episode's drawn extent), so a worm hanging half off the
             # plate keeps going; margin adds further slack on top of that.
             # NOTE: the field is clamped outside the region, so an escaped worm has no
             # gradient to navigate back with -- keep the margin modest.
@@ -285,7 +373,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
     default scale is sized to the worm (empirical speed ~0.01-0.03 cm/s, max ~0.07):
     the ~1 cm start->setpoint distance is covered in ~1000 steps even at the slow end
     (0.01 cm/s over a 200 s / 2000-step episode), with ample margin at average speed.
-    If you change ``init_x`` / ``setpoint_loc`` / ``arena_size`` / ``episode_length``,
+    If you change ``init_x`` / ``setpoint`` / ``arena_lx`` / ``episode_length``,
     keep a direct traversal comfortably inside the episode -- otherwise every step is
     net-negative and the agent's best move becomes ending the episode early by failing
     (the negative out_of_bounds entry in the ``termination_bonus`` reward discourages
@@ -311,6 +399,17 @@ class Thermotaxis(celegans_base.CelegansEnv):
         """
         super().__init__(config, config_overrides)
         self._rng = rng
+
+        # Resolve (and validate) the plate intervals first: they are static config, so
+        # doing it once here keeps the per-episode path off the ConfigDict, and the
+        # region helpers below -- used further down in this constructor for the worm
+        # marker's size -- read them. The candidate shape list is resolved here too, so
+        # an unknown `gradient_type` fails at construction rather than at first reset.
+        self._grad = {
+            name: resolve_interval(self._config[name], name)
+            for name in _GRADIENT_PARAMS
+        }
+        self._shape_candidates = Gradient.candidate_types(self._config.gradient_type)
 
         # ConfigDict annoyingly sorts dictionary by keys
         friction = [
@@ -457,33 +556,154 @@ class Thermotaxis(celegans_base.CelegansEnv):
         # Starting on or just past the plate edge only warns: it is legal (the field is
         # clamped there, and ``out_of_bounds`` needs every segment outside by default),
         # just rarely what was meant.
-        start_lx, start_ly = self._region_extent()
+        # Checked against the SMALLEST drawable plate: a start that is only on the plate
+        # for the larger draws of a randomized extent is exactly the case worth
+        # flagging.
+        start_lx, start_ly = self._min_region_extent()
         self._init_x = resolve_interval(self._config.init_x, "init_x", start_lx)
         self._init_y = resolve_interval(self._config.init_y, "init_y", start_ly)
         # The heading has no region to be checked against -- it is an angle in radians,
         # and any value is legal (the hinge wraps).
         self._init_rot = resolve_interval(self._config.init_rot, "init_rot")
+        # The setpoint is the worm's, not the plate's, so it resolves the same way --
+        # and is checked against the plate's temperature range rather than its extent.
+        self._setpoint = resolve_interval(self._config.setpoint, "setpoint")
+        self._check_setpoint_reachable()
         print(
             f"Worm will start in x={list(self._init_x)}, y={list(self._init_y)}, "
-            f"heading={list(self._init_rot)} rad "
-            "(low == high on an axis is a fixed start)."
+            f"heading={list(self._init_rot)} rad, "
+            f"setpoint={list(self._setpoint)} C "
+            "(low == high on an axis is a fixed value)."
         )
+        target = self._static_target_xy()
+        if target is not None:
+            print(
+                f"Target level set (T = {self._setpoint[0]} C) passes through "
+                f"({float(target[0]):.3f}, {float(target[1]):.3f}) cm."
+            )
 
     # ----------------------------------------------------------------- helpers
-    def _region_extent(self) -> tuple:
-        """Concrete thermal-region half-extents (Lx, Ly) from ``gradient_cfg.arena_size``.
+    def _grad_interval(self, name: str) -> tuple:
+        """``(low, high)`` for one plate parameter, resolved once in ``__init__``.
 
-        This is the subregion of the arena plane the gradient is defined over (and,
-        plus ``margin``, the out-of-bounds boundary). Uses the upper bound if an axis
-        is given as sampling bounds, so the (static) region always contains any
-        per-episode sampled gradient extent.
+        Every numeric plate parameter has exactly this shape, so config introspection
+        needs no type sniffing: ``low == high`` is the deterministic case, and anything
+        randomizable is already written as an interval.
         """
-        arena_size = self._config.gradient_cfg.arena_size
+        return self._grad[name]
 
-        def extent(v):
-            return float(max(v)) if is_bounds(v) else float(v)
+    def _region_extent(self) -> tuple:
+        """LARGEST thermal-region half-extents (Lx, Ly) the config can draw.
 
-        return extent(arena_size[0]), extent(arena_size[1])
+        The thermal region is the subregion of the arena plane the gradient is defined
+        over, and (plus ``margin``) the out-of-bounds boundary. When the extent is
+        randomized this is the *static upper bound* of that per-episode quantity, so it
+        is only correct for the things that are built once and must contain every draw:
+        the rendered floor, the baked field texture, the worm marker's size, and the
+        construction-time config checks. Everything evaluated per episode -- clamping,
+        the potential's normalizer, out-of-bounds -- must read ``info["region"]``
+        instead, which is the extent this episode's field was actually fitted to.
+        """
+        return self._grad_interval("arena_lx")[1], self._grad_interval("arena_ly")[1]
+
+    def _min_region_extent(self) -> tuple:
+        """SMALLEST thermal-region half-extents the config can draw.
+
+        The conservative extent for checks that must hold for *every* episode -- the
+        start location has to be on the plate even on the smallest draw.
+        """
+        return self._grad_interval("arena_lx")[0], self._grad_interval("arena_ly")[0]
+
+    def _plate_temp_range(self) -> tuple:
+        """``(min_lo, min_hi, max_lo, max_hi)``: the drawable ends of the plate's range.
+
+        Both shapes are pinned to ``[min_temp, max_temp]`` and each end is itself an
+        interval, so a config spans temperatures ``[min_lo, max_hi]`` at its most
+        generous and ``[min_hi, max_lo]`` on the narrowest plate it can draw. Note the
+        extent does not appear: randomizing ``arena_lx`` / ``arena_ly`` changes the
+        plate's *steepness*, never the range it covers, so setpoint reachability is a
+        question about these four numbers alone.
+        """
+        return self._grad_interval("min_temp") + self._grad_interval("max_temp")
+
+    def _check_setpoint_reachable(self) -> None:
+        """Check the setpoint interval against the plate temperatures the config draws.
+
+        A setpoint outside ``[min_temp, max_temp]`` has no level set on the plate at
+        all: :meth:`_temperature_at` clamps to the region, so the error saturates at the
+        plate edge and the episode is unsolvable. Two strengths of that, since with both
+        ends randomized the range differs per episode:
+
+        - **Raises** when the setpoint can never be reached, i.e. it falls outside even
+          the widest drawable range: ``min_lo <= setpoint.low <= setpoint.high <=
+          max_hi`` is violated. Nothing about such a config is trainable.
+        - **Warns** when it is merely not always reached -- inside the widest range but
+          outside the narrowest, so some draws are solvable and some are not. That is a
+          legitimate curriculum/ablation, just rarely what was meant.
+        """
+        min_lo, min_hi, max_lo, max_hi = self._plate_temp_range()
+        s_lo, s_hi = self._setpoint
+        if s_lo < min_lo or s_hi > max_hi:
+            raise ValueError(
+                f"setpoint=[{s_lo}, {s_hi}] falls outside every plate this config can "
+                f"draw (temperatures reach [{min_lo}, {max_hi}]); require "
+                f"min_temp.low <= setpoint.low <= setpoint.high <= max_temp.high."
+            )
+        if s_lo < min_hi or s_hi > max_lo:
+            warnings.warn(
+                f"setpoint=[{s_lo}, {s_hi}] leaves the narrowest plate this config can "
+                f"draw ([{min_hi}, {max_lo}]); those episodes have no target level set "
+                "on the plate and are unsolvable."
+            )
+        if min_hi >= max_lo:
+            warnings.warn(
+                f"min_temp (up to {min_hi}) can meet or exceed max_temp (down to "
+                f"{max_lo}); such draws give a flat or inverted gradient."
+            )
+        if "gaussian" in self._shape_candidates and s_lo <= min_hi:
+            warnings.warn(
+                f"setpoint=[{s_lo}, {s_hi}] reaches min_temp (up to {min_hi}) on a "
+                "gaussian plate, whose iso-setpoint ring diverges there; keep the "
+                "setpoint strictly above min_temp."
+            )
+
+    def _static_target_xy(self) -> Optional[np.ndarray]:
+        """The target point for this config, or ``None`` if it varies per episode.
+
+        Only defined when the setpoint, the shape and every plate parameter are fixed;
+        otherwise the goal is a per-episode draw and no single location describes it.
+        Used purely for the constructor's readout -- the environment never needs a goal
+        *point*, only the temperature error (see :meth:`Gradient.setpoint_xy`).
+        """
+        if self._setpoint[0] != self._setpoint[1]:
+            return None
+        if len(self._shape_candidates) != 1:
+            return None
+        # Every plate parameter is an interval, so "does this config vary?" is just
+        # "does any interval have low != high?" -- no type sniffing needed.
+        if any(low != high for low, high in self._grad.values()):
+            return None
+        shape_id = Gradient.sample_shape_id(self._shape_candidates, jax.random.key(0))
+        params = Gradient.make_gradient(
+            shape_id, **{name: jp.float32(low) for name, (low, _) in self._grad.items()}
+        )
+        return np.asarray(
+            Gradient.setpoint_xy(shape_id, params, jp.asarray(self._setpoint[0]))
+        )
+
+    def _episode_target_xy(self, info: Mapping[str, Any]) -> tuple:
+        """``(x, y)`` marker for one episode's goal, as plain floats (rendering only).
+
+        A point on the level set ``T = info["setpoint"]`` of that episode's field -- the
+        isotherm's nearest point to the plate centre on a linear plate, a point on the
+        ring for a gaussian one. It is only a marker: the goal is the whole level set,
+        and the ``render_trajectory`` view draws the full contour alongside it.
+        """
+        xy = Gradient.setpoint_xy(
+            info["shape_id"], jp.asarray(info["temp_field"]), info["setpoint"]
+        )
+        xy = np.asarray(xy, dtype=np.float32)
+        return float(xy[0]), float(xy[1])
 
     def _sensor_xy(self, data: mjx.Data) -> jp.ndarray:
         """Planar ``(x, y)`` of the thermosensory head body (temperature is read here)."""
@@ -511,11 +731,10 @@ class Thermotaxis(celegans_base.CelegansEnv):
             jp.stack([p[: self.config.dim] for p in bodies.values()]), axis=0
         )
 
-    def _clamp_to_region(self, xy: jp.ndarray) -> jp.ndarray:
-        """Clamp a planar position into the thermal region."""
-        lx, ly = self._region_extent()
-        bounds = jp.array([lx, ly], dtype=jp.float32)
-        return jp.clip(xy, -bounds, bounds)
+    @staticmethod
+    def _clamp_to_region(xy: jp.ndarray, info: Mapping[str, Any]) -> jp.ndarray:
+        """Clamp a planar position into *this episode's* thermal region."""
+        return jp.clip(xy, -info["region"], info["region"])
 
     def _temperature_at(self, xy: jp.ndarray, info: Mapping[str, Any]) -> jp.ndarray:
         """Temperature at the worm's exact (continuous) planar position ``xy``.
@@ -524,9 +743,14 @@ class Thermotaxis(celegans_base.CelegansEnv):
         evaluation: outside the region the field is flat at its boundary value (the
         plate's edge temperature). Without this, an unbounded shape like ``linear``
         would keep ramping over the infinite arena plane.
+
+        The clamp uses ``info["region"]``, the extent this episode's field was fitted
+        to, not the static bound -- clamping a randomized plate at its largest drawable
+        size would let a small, steep draw ramp past ``[min_temp, max_temp]`` in the
+        gap, breaking the invariant that a plate covers exactly its configured range.
         """
         return Gradient.evaluate(
-            info["shape_id"], info["temp_field"], self._clamp_to_region(xy)
+            info["shape_id"], info["temp_field"], self._clamp_to_region(xy, info)
         )
 
     def _temp_error(self, data: mjx.Data, info: Mapping[str, Any]) -> jp.ndarray:
@@ -542,10 +766,18 @@ class Thermotaxis(celegans_base.CelegansEnv):
         at the farthest point). Because :meth:`_temperature_at` clamps to the region,
         this bounds the error *everywhere in the world*, so the normalized potential
         stays in [0, 1] without the clip ever binding -- no flat dead zone outside.
+
+        Read at this episode's ``info["region"]``, so a randomized extent
+        renormalizes the potential per episode rather than against the largest plate.
         """
-        lx, ly = self._region_extent()
-        corners = jp.array(
-            [[-lx, -ly], [-lx, ly], [lx, -ly], [lx, ly]], dtype=jp.float32
+        lx, ly = info["region"][0], info["region"][1]
+        corners = jp.stack(
+            [
+                jp.stack([-lx, -ly]),
+                jp.stack([-lx, ly]),
+                jp.stack([lx, -ly]),
+                jp.stack([lx, ly]),
+            ]
         )
         temps = jax.vmap(lambda p: self._temperature_at(p, info))(corners)
         return jp.max(jp.abs(temps - info["setpoint"]))
@@ -591,22 +823,38 @@ class Thermotaxis(celegans_base.CelegansEnv):
     def _init_info(self, rng: jax.Array) -> Dict[str, Any]:
         """Build the per-episode ``info`` dict (gradient, setpoint, start, buffers, rng).
 
-        The planar start is drawn here, once per episode, from the ``init_x`` /
-        ``init_y`` intervals, and the initial heading from ``init_rot``. Each gets its
-        own key, split off the obs-noise stream so the gradient and noise keys are
-        bit-identical to what they were before the start was randomized -- and so the
-        start stays independent of the gradient sampling, which matters as soon as the
-        setpoint is randomized too (otherwise where the worm spawns would correlate with
-        where it has to get to). The heading gets a key of its own for the same reason:
-        so spawn position and facing stay uncorrelated.
+        This is the ONE place an episode's randomness is drawn. Every knob -- the plate's
+        shape and parameters, the worm's setpoint, its start and heading -- is sampled
+        here from a resolved interval, and the field factory is then handed concrete
+        numbers (see :mod:`vnl_playground.tasks.celegans.gradients`), so there is no
+        second sampler to keep in step and no key threaded into a helper.
+
+        Each draw gets its own key, split off the obs-noise stream so the gradient and
+        noise keys are bit-identical to what they were before any of this was randomized
+        -- and so the start stays independent of the plate *and* of the setpoint, which
+        is what keeps where the worm spawns from correlating with where it has to get to.
+        Later additions take their keys after the earlier ones (setpoint after start and
+        heading; the per-parameter plate keys split off ``grad_key``) so that adding an
+        axis leaves every existing stream bit-identical.
         """
         grad_key, stream_key = jax.random.split(rng)
         stream_key, noise_key = jax.random.split(stream_key)
         stream_key, start_key, rot_key = jax.random.split(stream_key, 3)
+        stream_key, setpoint_key = jax.random.split(stream_key)
 
-        shape_id, params, setpoint = Gradient.make_gradient(
-            grad_key, **self._config.gradient_cfg.to_dict()
-        )
+        # The plate: one key per parameter (so a deterministic one does not shift the
+        # others' draws) plus one for the shape choice, then straight into the factory
+        # by keyword -- `_GRADIENT_PARAMS` are exactly `make_gradient`'s arguments.
+        grad_keys = jax.random.split(grad_key, len(_GRADIENT_PARAMS) + 1)
+        plate = {
+            name: sample_interval(self._grad[name], key)
+            for name, key in zip(_GRADIENT_PARAMS, grad_keys)
+        }
+        shape_id = Gradient.sample_shape_id(self._shape_candidates, grad_keys[-1])
+        params = Gradient.make_gradient(shape_id, **plate)
+        region = jp.stack([plate["arena_lx"], plate["arena_ly"]]).astype(jp.float32)
+
+        setpoint = sample_interval(self._setpoint, setpoint_key)
         start_xy = sample_intervals((self._init_x, self._init_y), start_key)
         start_rot = sample_interval(self._init_rot, rot_key)
         return {
@@ -615,6 +863,10 @@ class Thermotaxis(celegans_base.CelegansEnv):
             "setpoint": setpoint,
             "temp_field": params,
             "shape_id": shape_id,
+            # This episode's plate half-extents (Lx, Ly): the clamp boundary, the
+            # potential's normalizer and the out-of-bounds test all read it, so they
+            # track a randomized extent instead of its static upper bound.
+            "region": region,
             "rng": stream_key,  # persistent obs-noise stream
             "noise_key": noise_key,  # refreshed each step
             # Ring buffer of past sensor readings, shared by the obs delay and the obs
@@ -1013,10 +1265,11 @@ class Thermotaxis(celegans_base.CelegansEnv):
         ``require_all_bodies`` the episode ends only once *every* segment is outside, so
         a worm hanging half off the plate keeps going and a head flick across the
         boundary costs nothing; otherwise the reward point alone is tested.
+
+        The boundary is this episode's ``info["region"]``, so with a randomized
+        extent the worm has to stay on the plate it was actually given.
         """
-        del info
-        lx, ly = self._region_extent()
-        bounds = jp.array([lx + margin, ly + margin], dtype=jp.float32)
+        bounds = info["region"] + margin
         if not require_all_bodies:
             return jp.any(jp.abs(self._body_xy(data)) > bounds)
         bodies = self._get_bodies_pos(data, flatten=False)
@@ -1053,12 +1306,16 @@ class Thermotaxis(celegans_base.CelegansEnv):
         xs = np.linspace(-lx, lx, n, endpoint=False) + lx / n
         ys = np.linspace(ly, -ly, n, endpoint=False) - ly / n
         gx, gy = np.meshgrid(xs, ys)  # (n, n): axis 1 -> +x, axis 0 -> -y
+        # Sampled through _temperature_at, not Gradient.evaluate, so the texture shows
+        # the field the worm actually senses -- clamped flat outside this episode's
+        # region. That matters once the extent is randomized: the floor is baked at
+        # the largest drawable extent, and the band between this episode's plate edge
+        # and that is exactly where a raw evaluation would paint temperatures the worm
+        # can never sense (a linear field ramping on past min/max_temp).
         temps = np.asarray(
-            jax.vmap(
-                lambda p: Gradient.evaluate(
-                    info["shape_id"], jp.asarray(info["temp_field"]), p
-                )
-            )(jp.asarray(np.stack([gx.ravel(), gy.ravel()], axis=-1)))
+            jax.vmap(lambda p: self._temperature_at(p, info))(
+                jp.asarray(np.stack([gx.ravel(), gy.ravel()], axis=-1))
+            )
         )
         temp_rgb = self._temperature_colors(temps, 1.0)[:, :3].reshape(n, n, 3)
 
@@ -1231,8 +1488,10 @@ class Thermotaxis(celegans_base.CelegansEnv):
         The field is baked into a texture on the floor geom itself (blue = cold, red =
         warm) rather than drawn as an overlay of tile geoms, so the plate is colored
         *and* keeps a real checker, at a resolution independent of per-frame cost.
-        A green marker sits at the setpoint and a black one at the worm (the ~mm worm
-        is otherwise sub-pixel at arena scale). When ``annotate`` is set, each frame is
+        A green marker sits on the target level set ``T = setpoint`` (a point on it --
+        the goal is the whole isotherm/ring, see :meth:`_episode_target_xy`) and a black
+        one at the worm (the ~mm worm is otherwise sub-pixel at arena scale). When
+        ``annotate`` is set, each frame is
         captioned with the episode step, per-step reward, cumulative reward,
         ``current_temp / setpoint``, and any terminations that have fired.
 
@@ -1280,9 +1539,8 @@ class Thermotaxis(celegans_base.CelegansEnv):
 
         # Episode-constant gradient params (from the first state).
         info0 = trajectory[0].info
-        params = np.asarray(info0["temp_field"], dtype=np.float32)
         setpoint = float(np.asarray(info0["setpoint"]))
-        setpoint_loc = (float(params[1]), float(params[2]))  # lx, ly packed in params
+        setpoint_loc = self._episode_target_xy(info0)
 
         # Frame the thermal region, not the (much larger) arena plane.
         arena_lx, arena_ly = self._region_extent()
@@ -1498,11 +1756,13 @@ class Thermotaxis(celegans_base.CelegansEnv):
             return []
 
         info0 = trajectory[0].info
-        shape_id = jp.int32(int(np.asarray(info0["shape_id"])))
-        params = jp.asarray(np.asarray(info0["temp_field"], dtype=np.float32))
         setpoint = float(np.asarray(info0["setpoint"]))
-        setpoint_loc = (float(params[1]), float(params[2]))
-        arena_lx, arena_ly = self._region_extent()
+        setpoint_loc = self._episode_target_xy(info0)
+        # Frame this EPISODE's plate, not the largest drawable one: with a randomized
+        # a randomized extent the two differ, and the whole point of this view is to show where
+        # the worm went relative to the boundary it was actually given.
+        region = np.asarray(info0["region"], dtype=np.float32)
+        arena_lx, arena_ly = float(region[0]), float(region[1])
 
         # Smooth temperature field for imshow / contour (evaluated at the exact
         # continuous grid of sample points -- this is display only).
@@ -1512,7 +1772,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
             np.linspace(-arena_ly, arena_ly, n),
         )
         field = np.asarray(
-            jax.vmap(lambda p: Gradient.evaluate(shape_id, params, p))(
+            jax.vmap(lambda p: self._temperature_at(p, info0))(
                 jp.asarray(np.stack([cgx.ravel(), cgy.ravel()], axis=-1))
             )
         ).reshape(n, n)

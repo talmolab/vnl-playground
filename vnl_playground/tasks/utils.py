@@ -1,18 +1,18 @@
 """Task-level utilities: MuJoCo spec editing (scaling, recoloring) and the
 per-episode sampling helpers environments share for randomizing locations.
 
-The sampling helpers implement two conventions used across envs:
+Randomizable config values use one convention: an *interval*, the mapping
+``{"low": ..., "high": ...}``, validated once at construction with
+:func:`resolve_interval` and sampled per episode with :func:`sample_interval`.
+``low == high`` is the deterministic case and consumes no randomness. A plain scalar in
+a config is therefore always a fixed value -- the two are never interchangeable, so a
+parameter's shape alone says whether it can vary.
 
-- *bounds* (leaf-level): a length-2 iterable of scalars is ``[low, high]`` and is
-  uniform-sampled; anything else is a fixed value. Applied per leaf, so a coordinate
-  like ``(x, y)`` randomizes its elements independently (see
-  :func:`sample_bounds`, used by :mod:`vnl_playground.tasks.celegans.gradients`).
-- *interval* (mapping): a ``{"low": ..., "high": ...}`` mapping, validated once at
-  construction with :func:`resolve_interval` and sampled per episode with
-  :func:`sample_interval`. ``low == high`` is the deterministic case and consumes no
-  randomness.
+(An older leaf-level *bounds* convention, where a length-2 iterable meant
+``[low, high]``, was removed: it made ``(2.0, 2.0)`` ambiguous between a coordinate and
+a pair of bounds, which cost every consumer a per-argument rule to disambiguate.)
 
-Both decide the fixed-vs-sampled branch on *static* config, so a deterministic value
+The fixed-vs-sampled branch is decided on *static* config, so a deterministic value
 compiles to a constant under ``jit``/``vmap``.
 """
 
@@ -30,36 +30,6 @@ import numpy as np
 def is_scalar(x: Any) -> bool:
     """True if ``x`` is a plain Python number (not an iterable/array)."""
     return isinstance(x, (int, float)) and not isinstance(x, bool)
-
-
-def is_bounds(arg: Any) -> bool:
-    """True if ``arg`` is a length-2 iterable of scalars, i.e. ``[low, high]``."""
-    return (
-        isinstance(arg, (list, tuple))
-        and len(arg) == 2
-        and all(is_scalar(x) for x in arg)
-    )
-
-
-def sample_bounds(arg: Any, key: jax.Array) -> jp.ndarray:
-    """Resolve a leaf argument to a scalar array.
-
-    A length-2 iterable of scalars is uniform-sampled in ``[arg[0], arg[1]]`` using
-    ``key``; any other value is returned as a fixed scalar array. This is a
-    trace-time Python branch on the (static) config value, so ``key`` is only
-    consumed for the random case.
-
-    Args:
-        arg: Either ``[low, high]`` bounds or a fixed value.
-        key: Random key, used only when ``arg`` is bounds.
-
-    Returns:
-        A scalar array.
-    """
-    if is_bounds(arg):
-        lo, hi = float(arg[0]), float(arg[1])
-        return jax.random.uniform(key, (), minval=lo, maxval=hi)
-    return jp.asarray(arg, dtype=jp.float32)
 
 
 def resolve_interval(
