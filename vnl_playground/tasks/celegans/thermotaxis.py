@@ -48,8 +48,9 @@ heading one more in radians (``init_rot``), the worm's setpoint one more in degr
 ``arena_ly``, ``source_x`` / ``source_y`` and ``source_sigma``. Coordinates are two
 named intervals rather than an ``(x, y)`` pair precisely so the rule stays exact -- a
 bare ``(2.0, 2.0)`` could be read as either a point or a pair of bounds. The one
-differently-shaped knob is ``gradient_type``, a discrete choice, which takes a list to
-randomize the field shape.
+differently-shaped knob is ``gradient_type``, a discrete choice, which is always a
+string: ``"linear"``, a comma-separated ``"linear,gaussian"`` to randomize the field
+shape per episode, or ``"random"`` for every implemented type.
 
 All of it is drawn in one place: :meth:`Thermotaxis._init_info`, called from ``reset``,
 samples every interval and hands :func:`Gradient.make_gradient` concrete numbers. The
@@ -175,7 +176,10 @@ def default_config() -> config_dict.ConfigDict:
         #
         # Deliberately no goal location: min_temp/max_temp over arena_lx/arena_ly pin
         # the field completely, and the target comes from `setpoint`.
-        gradient_type="linear",  # str | list[str] | "random"; default linear
+        # Which field shape(s) an episode may draw. Always a string, so it stays
+        # overridable: "linear", a comma-separated "linear,gaussian" to pick uniformly
+        # among them per episode, or "random" for every implemented type.
+        gradient_type="linear",
         # The plate's temperature range, and the only control on gradient steepness.
         # Both shapes are pinned to it exactly: `linear` runs min_temp at x = -Lx to
         # max_temp at x = +Lx (slope 2.5 C/cm at the defaults), and `gaussian` peaks at

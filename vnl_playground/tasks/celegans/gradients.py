@@ -128,7 +128,16 @@ class Gradient:
 
     @classmethod
     def candidate_types(cls, gradient_type: Any) -> List[str]:
-        """Resolve ``gradient_type`` (str/list/"random"/None) to a candidate list."""
+        """Resolve ``gradient_type`` to the list of shapes an episode may draw from.
+
+        Accepts ``"linear"``, a comma-separated ``"linear,gaussian"``, ``"random"`` for
+        every implemented type, or ``None`` -> ``"linear"``. The comma form exists
+        because the config field is typed ``str``: ConfigDict refuses to override a
+        string with a list, so a sequence would make the multi-shape case reachable only
+        by editing ``default_config`` -- and a field that changes type depending on what
+        you want from it is exactly the ambiguity this config avoids elsewhere. A real
+        ``list``/``tuple`` is still accepted for programmatic callers.
+        """
         if gradient_type is None:
             return ["linear"]
         if gradient_type == "random":
@@ -136,7 +145,9 @@ class Gradient:
         if isinstance(gradient_type, (list, tuple)):
             candidates = list(gradient_type)
         else:
-            candidates = [gradient_type]
+            candidates = [t.strip() for t in str(gradient_type).split(",") if t.strip()]
+        if not candidates:
+            raise ValueError("gradient_type resolved to no candidates.")
         for t in candidates:
             if t not in cls.TYPES:
                 raise ValueError(
