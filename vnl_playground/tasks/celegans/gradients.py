@@ -16,7 +16,8 @@ Convention: any argument passed as a length-2 iterable of scalars is treated as
 applied at the *leaf* level, so coordinate arguments like ``setpoint_loc`` are
 ``(x, y)`` pairs whose elements each follow the rule
 (``setpoint_loc=(5.0, 0.0)`` -> fixed point; ``setpoint_loc=([3, 7], 0.0)`` ->
-``x ~ U(3, 7)``, ``y = 0``).
+``x ~ U(3, 7)``, ``y = 0``). The rule itself lives in
+:func:`vnl_playground.tasks.utils.sample_bounds`, shared with the other tasks.
 """
 
 from typing import Any, List, Sequence, Tuple
@@ -24,37 +25,11 @@ from typing import Any, List, Sequence, Tuple
 import jax
 import jax.numpy as jp
 
+from vnl_playground.tasks.utils import sample_bounds
+
 # Width of the (padded) parameter vector stored in ``info``. Must be >= the number
 # of parameters any single gradient type packs.
 _PARAM_WIDTH = 6
-
-
-def _is_scalar(x: Any) -> bool:
-    """True if ``x`` is a plain Python number (not an iterable/array)."""
-    return isinstance(x, (int, float)) and not isinstance(x, bool)
-
-
-def _is_bounds(arg: Any) -> bool:
-    """True if ``arg`` is a length-2 iterable of scalars, i.e. ``[low, high]``."""
-    return (
-        isinstance(arg, (list, tuple))
-        and len(arg) == 2
-        and all(_is_scalar(x) for x in arg)
-    )
-
-
-def _resolve(arg: Any, key: jax.Array) -> jp.ndarray:
-    """Resolve a leaf argument to a scalar array.
-
-    A length-2 iterable of scalars is uniform-sampled in ``[arg[0], arg[1]]`` using
-    ``key``; any other value is returned as a fixed scalar array. This is a
-    trace-time Python branch on the (static) config value, so ``key`` is only
-    consumed for the random case.
-    """
-    if _is_bounds(arg):
-        lo, hi = float(arg[0]), float(arg[1])
-        return jax.random.uniform(key, (), minval=lo, maxval=hi)
-    return jp.asarray(arg, dtype=jp.float32)
 
 
 def _pack(vals: Sequence[Any]) -> jp.ndarray:
@@ -112,14 +87,14 @@ class Gradient:
         candidates = cls._candidate_types(gradient_type)
 
         keys = jax.random.split(rng, 9)
-        setpoint_v = _resolve(setpoint, keys[0])
-        lx = _resolve(setpoint_loc[0], keys[1])
-        ly = _resolve(setpoint_loc[1], keys[2])
-        min_t = _resolve(min_temp, keys[3])
-        max_t = _resolve(max_temp, keys[4])
-        arena_lx = _resolve(arena_size[0], keys[5])
-        arena_ly = _resolve(arena_size[1], keys[6])
-        sigma = _resolve(type_kwargs.get("sigma", 3.0), keys[7])
+        setpoint_v = sample_bounds(setpoint, keys[0])
+        lx = sample_bounds(setpoint_loc[0], keys[1])
+        ly = sample_bounds(setpoint_loc[1], keys[2])
+        min_t = sample_bounds(min_temp, keys[3])
+        max_t = sample_bounds(max_temp, keys[4])
+        arena_lx = sample_bounds(arena_size[0], keys[5])
+        arena_ly = sample_bounds(arena_size[1], keys[6])
+        sigma = sample_bounds(type_kwargs.get("sigma", 3.0), keys[7])
 
         build_args = dict(
             setpoint=setpoint_v,

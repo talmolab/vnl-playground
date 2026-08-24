@@ -25,11 +25,12 @@ resting height and every proprioceptive input are identical to the other C. eleg
 tasks; the worm cannot fall off, hence the planar out-of-bounds termination rather
 than a z-threshold one.
 
-Defaults are deterministic: a fixed start at the origin, a fixed setpoint anchored on
-the right, and a linear left->right gradient the worm traverses. Per-episode
+Defaults are deterministic: a fixed start at the origin facing +x, a fixed setpoint
+anchored on the right, and a linear left->right gradient the worm traverses. Per-episode
 randomization is opt-in and driven entirely by the key passed to ``reset``, so it works
 under vmap. The planar start is a ``low``/``high`` interval per axis (``init_x`` /
-``init_y``), uniform-sampled unless the two are equal; every gradient parameter
+``init_y``) and the initial heading is one more such interval in radians
+(``init_rot``), each uniform-sampled unless its two ends are equal; every gradient parameter
 (``gradient_cfg``: setpoint, anchor, temperature range, extent) follows the separate
 leaf convention of :mod:`vnl_playground.tasks.celegans.gradients`, where a length-2
 iterable is ``[low, high]`` bounds, and ``gradient_type`` takes a list to randomize the
@@ -51,6 +52,12 @@ from mujoco_playground._src import mjx_env
 from vnl_playground.tasks.celegans import base as celegans_base
 from vnl_playground.tasks.celegans.gradients import Gradient
 from vnl_playground.tasks.reward_registry import RewardRegistry
+from vnl_playground.tasks.utils import (
+    is_bounds,
+    resolve_interval,
+    sample_interval,
+    sample_intervals,
+)
 
 _registry = RewardRegistry()
 
@@ -83,6 +90,27 @@ def default_config() -> config_dict.ConfigDict:
         # sampled rectangle if you widen these intervals substantially.
         init_x={"low":0.0, "high":0.0},
         init_y={"low":0.0, "high":0.0},
+        # Initial heading, IN RADIANS, written to the `free_body_rot` hinge by reset().
+        # Same ``low``/``high`` interval convention as init_x/init_y (``low == high`` is
+        # deterministic and consumes no randomness). 0 is the model's own spawn
+        # orientation: the worm faces +x, i.e. straight up the default gradient. Use
+        # ``{"low": -jp.pi, "high": jp.pi}`` for a uniformly random heading.
+        #
+        # This is the randomization that forces gradient *search* rather than gradient
+        # *following*. With a fixed heading the default field is solvable open-loop --
+        # "go forward" is a policy -- so the sensory channel is decorative; once the
+        # heading is random the worm has to read dT/dt (or the `origin` observation, if
+        # left enabled) to decide which way to turn. Expect this to be the axis that
+        # actually needs `obs_history` > 0.
+        #
+        # Note the worm rotates rigidly about the `free_body_rot` hinge, which sits at
+        # the FIRST segment (the spawn point), not at the mid-body root. So the reward
+        # point swings on a ~0.05 cm circle about the start coordinate (measured: the
+        # root's swing radius is 0.0498 cm), and the heading perturbs the start error by
+        # up to that radius * the gradient slope -- ~0.125 C on the default field. That
+        # is an order of magnitude below what widening init_x does, so it does not by
+        # itself call for an exp_scale retune.
+        init_rot={"low": 0.0, "high": 0.0},
         # kwargs for Gradient.make_gradient; any iterable leaf is [low, high] bounds
         gradient_cfg=dict(
             gradient_type="linear",  # str | list[str] | "random"; default linear
@@ -316,8 +344,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
             contact_geom = mujoco.mjtGeom.mjGEOM_SPHERE
 
         # Spawn at the origin facing +x; the planar (x, y) start is set in reset() by
-        # writing the root slide-joint qpos (see _set_root_xy).
-        print(f"Worm will be initialized between {list(zip(self.config.init_x.values(), self.config.init_y.values()))}")
+        # writing the root slide-joint qpos (see base's _set_root).
         self.add_worm(
             torque_actuators=self._config.torque_actuators,
             rescale_factor=self._config.rescale_factor,
@@ -352,22 +379,6 @@ class Thermotaxis(celegans_base.CelegansEnv):
         worm_site.group = 3
 
         self.compile()
-
-        # Cache the (static) qpos addresses of the planar root slide joints.
-        self._rootx_qadr = int(
-            self.mj_model.jnt_qposadr[
-                mujoco.mj_name2id(
-                    self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, f"rootx{self.suffix}"
-                )
-            ]
-        )
-        self._rooty_qadr = int(
-            self.mj_model.jnt_qposadr[
-                mujoco.mj_name2id(
-                    self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, f"rooty{self.suffix}"
-                )
-            ]
-        )
 
         # Normalizer for the base class's `rewards/normalized` metric. Brax's
         # EvalWrapper SUMS metrics over an episode, so that metric accumulates to
@@ -443,49 +454,22 @@ class Thermotaxis(celegans_base.CelegansEnv):
         # Resolve (and validate) the planar start intervals once, here: they are static
         # config, so the fixed-vs-sampled branch is decided at trace time rather than
         # per step. Cached as plain floats so reset() never touches the ConfigDict.
+        # Starting on or just past the plate edge only warns: it is legal (the field is
+        # clamped there, and ``out_of_bounds`` needs every segment outside by default),
+        # just rarely what was meant.
         start_lx, start_ly = self._region_extent()
-        self._init_x = self._start_interval(self._config.init_x, "init_x", start_lx)
-        self._init_y = self._start_interval(self._config.init_y, "init_y", start_ly)
+        self._init_x = resolve_interval(self._config.init_x, "init_x", start_lx)
+        self._init_y = resolve_interval(self._config.init_y, "init_y", start_ly)
+        # The heading has no region to be checked against -- it is an angle in radians,
+        # and any value is legal (the hinge wraps).
+        self._init_rot = resolve_interval(self._config.init_rot, "init_rot")
+        print(
+            f"Worm will start in x={list(self._init_x)}, y={list(self._init_y)}, "
+            f"heading={list(self._init_rot)} rad "
+            "(low == high on an axis is a fixed start)."
+        )
 
     # ----------------------------------------------------------------- helpers
-    @staticmethod
-    def _start_interval(spec: Any, name: str, extent: float) -> tuple:
-        """Validate one planar start interval and return it as ``(low, high)`` floats.
-
-        ``spec`` is a mapping with ``low`` / ``high`` keys; ``low == high`` means a
-        deterministic start at that coordinate. Only *warns* when the interval can put
-        the worm outside the thermal region -- starting on or just past the plate edge
-        is legal (the field is clamped there, and ``out_of_bounds`` needs every segment
-        outside by default), just rarely what was meant.
-        """
-        try:
-            low, high = float(spec["low"]), float(spec["high"])
-        except (TypeError, KeyError, IndexError, ValueError) as exc:
-            raise ValueError(
-                f"{name} must be a mapping with 'low' and 'high' scalar keys; "
-                f"got {spec!r}."
-            ) from exc
-        if low > high:
-            raise ValueError(f"{name} has low ({low}) > high ({high}).")
-        if max(abs(low), abs(high)) > extent:
-            warnings.warn(
-                f"{name}=[{low}, {high}] can start the worm outside the thermal "
-                f"region (half-extent {extent}), where the temperature field is flat."
-            )
-        return low, high
-
-    @staticmethod
-    def _sample_start(interval: tuple, key: jax.Array) -> jp.ndarray:
-        """Draw one start coordinate: ``U(low, high)``, or the constant if they match.
-
-        The equality test is on static config, so a deterministic coordinate compiles
-        to a constant and consumes no randomness.
-        """
-        low, high = interval
-        if low == high:
-            return jp.asarray(low, dtype=jp.float32)
-        return jax.random.uniform(key, (), minval=low, maxval=high)
-
     def _region_extent(self) -> tuple:
         """Concrete thermal-region half-extents (Lx, Ly) from ``gradient_cfg.arena_size``.
 
@@ -497,26 +481,13 @@ class Thermotaxis(celegans_base.CelegansEnv):
         arena_size = self._config.gradient_cfg.arena_size
 
         def extent(v):
-            return float(max(v)) if isinstance(v, (list, tuple)) else float(v)
+            return float(max(v)) if is_bounds(v) else float(v)
 
         return extent(arena_size[0]), extent(arena_size[1])
 
-    def _set_root_xy(self, data: mjx.Data, x: jp.ndarray, y: jp.ndarray) -> mjx.Data:
-        """Place the worm's planar root at world ``(x, y)`` via slide-joint qpos."""
-        qpos = data.qpos.at[self._rootx_qadr].set(x).at[self._rooty_qadr].set(y)
-        data = data.replace(qpos=qpos)
-        return mjx.forward(self.mjx_model, data)
-
-    def _worm_xy(self, data: mjx.Data) -> jp.ndarray:
-        """Worm root (mid-body) planar position ``(x, y)``."""
-        return self._get_root_pos(data)[: self.config.dim]
-
     def _sensor_xy(self, data: mjx.Data) -> jp.ndarray:
         """Planar ``(x, y)`` of the thermosensory head body (temperature is read here)."""
-        head = data.bind(
-            self.mjx_model, self._spec.body(f"{self._config.sensor_body}{self.suffix}")
-        )
-        return head.xpos[: self.config.dim]
+        return self._get_body_pos(data, self._config.sensor_body)[: self.config.dim]
 
     def _body_xy(self, data: mjx.Data) -> jp.ndarray:
         """Planar position the *reward* is scored at (see ``config.reward_body``).
@@ -530,7 +501,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         if where == "head":
             return self._sensor_xy(data)
         if where == "root":
-            return self._worm_xy(data)
+            return self._get_root_pos(data)[: self.config.dim]
         if where != "centroid":
             raise ValueError(
                 f"Unknown reward_body '{where}'; expected centroid | root | head."
@@ -621,27 +592,26 @@ class Thermotaxis(celegans_base.CelegansEnv):
         """Build the per-episode ``info`` dict (gradient, setpoint, start, buffers, rng).
 
         The planar start is drawn here, once per episode, from the ``init_x`` /
-        ``init_y`` intervals. It gets its own keys, split off the obs-noise stream so
-        the gradient and noise keys are bit-identical to what they were before the start
-        was randomized -- and so the start stays independent of the gradient sampling,
-        which matters as soon as the setpoint is randomized too (otherwise where the
-        worm spawns would correlate with where it has to get to).
+        ``init_y`` intervals, and the initial heading from ``init_rot``. Each gets its
+        own key, split off the obs-noise stream so the gradient and noise keys are
+        bit-identical to what they were before the start was randomized -- and so the
+        start stays independent of the gradient sampling, which matters as soon as the
+        setpoint is randomized too (otherwise where the worm spawns would correlate with
+        where it has to get to). The heading gets a key of its own for the same reason:
+        so spawn position and facing stay uncorrelated.
         """
         grad_key, stream_key = jax.random.split(rng)
         stream_key, noise_key = jax.random.split(stream_key)
-        stream_key, x_key, y_key = jax.random.split(stream_key, 3)
+        stream_key, start_key, rot_key = jax.random.split(stream_key, 3)
 
         shape_id, params, setpoint = Gradient.make_gradient(
             grad_key, **self._config.gradient_cfg.to_dict()
         )
-        start_xy = jp.stack(
-            [
-                self._sample_start(self._init_x, x_key),
-                self._sample_start(self._init_y, y_key),
-            ]
-        ).astype(jp.float32)
+        start_xy = sample_intervals((self._init_x, self._init_y), start_key)
+        start_rot = sample_interval(self._init_rot, rot_key)
         return {
             "start_xy": start_xy,
+            "start_rot": start_rot,
             "setpoint": setpoint,
             "temp_field": params,
             "shape_id": shape_id,
@@ -685,13 +655,19 @@ class Thermotaxis(celegans_base.CelegansEnv):
             naconmax=self._config.naconmax,
             njmax=self._config.njmax,
         )
-        # Place the worm at this episode's start by writing the planar root slide
-        # joints. With scalar init_x/init_y at 0 this reproduces the model's own origin
-        # spawn exactly; with bounds it is where the uniform sample landed.
-        # NOTE: _set_root_xy ends in mjx.forward, which is required either way --
+        # Place the worm at this episode's start by writing the planar root slide joints
+        # and the heading hinge. With init_x/init_y/init_rot all fixed at 0 this
+        # reproduces the model's own origin spawn exactly; with bounds it is where the
+        # uniform samples landed. The root z stays 0 (the spawn height is the `init_z`
+        # frame offset applied in add_worm).
+        # NOTE: _set_root ends in mjx.forward, which is required either way --
         # mjx.make_data does not populate xpos/xmat, so without it every position read
         # below (sensor, centroid, origin, proprioception) would see zeros.
-        data = self._set_root_xy(data, info["start_xy"][0], info["start_xy"][1])
+        data = self._set_root(
+            data,
+            pos=(info["start_xy"][0], info["start_xy"][1], 0.0),
+            rot=info["start_rot"],
+        )
 
         # Prefill the ring buffer (delay + history) and settle the sensor at the initial
         # (head-sensed) temperature. The prefill is the clean temperature: the episode
