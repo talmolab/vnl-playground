@@ -6,7 +6,7 @@ creating and managing C. elegans simulation environments using MuJoCo.
 
 import collections
 import logging
-from typing import Any, Dict, List, Optional, Tuple, Union, Mapping
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, Mapping
 from xml.etree import ElementTree as ET
 from pprint import pformat
 
@@ -114,6 +114,7 @@ class CelegansEnv(mjx_env.MjxEnv):
         self._compiled = False
         self._n_worms = 0
         self._max_reward = -jp.inf
+        self._joint_qadr_cache: Dict[str, int] = {}
 
     def __repr__(self) -> str:
         xml_paths = pformat(
@@ -505,6 +506,93 @@ class CelegansEnv(mjx_env.MjxEnv):
         metrics["terminations/any"] = jp.astype(any_terminated, float)
         return any_terminated
 
+    def _get_body(self, data: mjx.Data, body: str) -> mjx.Data:
+        """Bind one of the walker's bodies, by unsuffixed name.
+
+        Args:
+            data: MuJoCo simulation data.
+            body: Body name *without* the walker suffix (e.g. ``"torso1_body"``).
+
+        Returns:
+            The bound body view (``xpos``, ``xquat``, ``xmat``, ``subtree_linvel``, ...).
+        """
+        return data.bind(self.mjx_model, self._spec.body(f"{body}{self.suffix}"))
+
+    def _get_body_pos(self, data: mjx.Data, body: str) -> jp.ndarray:
+        """Global position of one of the walker's bodies, by unsuffixed name.
+
+        Args:
+            data: MuJoCo simulation data.
+            body: Body name *without* the walker suffix.
+
+        Returns:
+            Body position ``(x, y, z)`` in global coordinates.
+        """
+        return self._get_body(data, body).xpos
+
+    def _set_root(
+        self,
+        data: mjx.Data,
+        pos: Union[Sequence[float], jp.ndarray] = (0.0, 0.0, 0.0),
+        rot: Union[float, jp.ndarray] = 0.0,
+    ) -> mjx.Data:
+        """Place the walker's root at world ``pos`` with planar heading ``rot``.
+
+        Writes the root slide joints (``rootx`` / ``rooty`` / ``rootz``) and the
+        ``free_body_rot`` hinge that :meth:`add_worm` adds for ``trans_joint="slide"``,
+        then runs ``mjx.forward`` so every downstream position read (``xpos``, ``xmat``,
+        sensors) reflects the new pose. The forward is required after
+        ``mjx.make_data`` regardless, since that does not populate ``xpos`` / ``xmat``.
+
+        Args:
+            data: MuJoCo simulation data.
+            pos: World ``(x, y, z)`` for the root, each a scalar or traced scalar.
+                Defaults to the origin.
+            rot: Heading about ``+z`` in radians (the ``free_body_rot`` hinge).
+                Defaults to 0, i.e. the model's spawn orientation.
+
+        Returns:
+            Data with the new root pose, forwarded.
+
+        Raises:
+            ValueError: If the walker has no slide root joints (e.g. it was built with
+                ``trans_joint="free"``), whose qpos layout this does not handle.
+        """
+        qpos = data.qpos
+        for name, value in zip(
+            ("rootx", "rooty", "rootz", "free_body_rot"), (*pos, rot)
+        ):
+            qpos = qpos.at[self._joint_qadr(name)].set(value)
+        return mjx.forward(self.mjx_model, data.replace(qpos=qpos))
+
+    def _joint_qadr(self, joint: str) -> int:
+        """Cached qpos address of one of the walker's joints, by unsuffixed name.
+
+        Static model data, so this is resolved once per joint and reused -- reset()
+        paths call it under trace.
+
+        Args:
+            joint: Joint name *without* the walker suffix (e.g. ``"rootx"``).
+
+        Returns:
+            Index into ``data.qpos`` of the joint's first coordinate.
+
+        Raises:
+            ValueError: If the joint does not exist in the compiled model.
+        """
+        cache = self._joint_qadr_cache
+        if joint not in cache:
+            jid = mujoco.mj_name2id(
+                self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, f"{joint}{self.suffix}"
+            )
+            if jid < 0:
+                raise ValueError(
+                    f"Joint '{joint}{self.suffix}' not found in the compiled model. "
+                    f"Available joints: {[j.name for j in self._spec.joints]}"
+                )
+            cache[joint] = int(self.mj_model.jnt_qposadr[jid])
+        return cache[joint]
+
     def _get_root_pos(self, data: mjx.Data) -> jp.ndarray:
         """Get root position from the environment.
 
@@ -525,9 +613,7 @@ class CelegansEnv(mjx_env.MjxEnv):
         Returns:
             Root body quaternion (w, x, y, z).
         """
-        return data.bind(
-            self.mjx_model, self._spec.body(f"{self.root_name}{self.suffix}")
-        ).xquat
+        return self.root_body(data).xquat
 
     def _get_appendages_pos(
         self, data: mjx.Data, flatten: bool = True
@@ -542,14 +628,10 @@ class CelegansEnv(mjx_env.MjxEnv):
             If flatten=True, returns flattened array of all appendage positions.
             If flatten=False, returns dict mapping appendage names to positions.
         """
-        root = data.bind(
-            self.mjx_model, self._spec.body(f"{self.root_name}{self.suffix}")
-        )
+        root = self.root_body(data)
         appendages_pos = collections.OrderedDict()
         for apppendage_name in self.end_eff_names:
-            global_xpos = data.bind(
-                self.mjx_model, self.spec.body(f"{apppendage_name}{self.suffix}")
-            ).xpos
+            global_xpos = self._get_body_pos(data, apppendage_name)
             egocentric_xpos = jp.dot(global_xpos - root.xpos, root.xmat)
             appendages_pos[apppendage_name] = egocentric_xpos
         if flatten:
@@ -571,10 +653,7 @@ class CelegansEnv(mjx_env.MjxEnv):
         """
         bodies_pos = collections.OrderedDict()
         for body_name in self.body_names:
-            global_xpos = data.bind(
-                self.mjx_model, self.spec.body(f"{body_name}{self.suffix}")
-            ).xpos
-            bodies_pos[body_name] = global_xpos
+            bodies_pos[body_name] = self._get_body_pos(data, body_name)
         if flatten:
             bodies_pos, _ = jax.flatten_util.ravel_pytree(bodies_pos)
         return bodies_pos
@@ -649,11 +728,7 @@ class CelegansEnv(mjx_env.MjxEnv):
         Returns:
             Z-coordinate of the root body position.
         """
-        torso_pos = data.bind(
-            self.mjx_model, self.spec.body(f"{self.root_name}{self.suffix}")
-        ).xpos
-        torso_z = torso_pos[2]
-        return torso_z  # self.root_body(data).xpos[1]
+        return self._get_root_pos(data)[2]
 
     def _get_world_zaxis(self, data: mjx.Data) -> jp.ndarray:
         """Get the world z-axis in the root body frame.
@@ -783,9 +858,7 @@ class CelegansEnv(mjx_env.MjxEnv):
             Root body data.
         """
         # TODO: Double-check which body should be considered the root (walker or torso)
-        return data.bind(
-            self.mjx_model, self._spec.body(f"{self.root_name}{self._suffix}")
-        )
+        return self._get_body(data, self.root_name)
 
     def gyro(self, data: mjx.Data) -> jp.ndarray:
         """Get the gyro sensor data.
@@ -836,9 +909,7 @@ class CelegansEnv(mjx_env.MjxEnv):
             Subtree linear velocity sensor data.
         """
         if body_name is not None:
-            return data.bind(
-                self.mjx_model, self._spec.body(f"{body_name}{self._suffix}")
-            ).subtree_linvel
+            return self._get_body(data, body_name).subtree_linvel
 
         return data.bind(
             self.mjx_model, self._spec.sensor(f"subtreelinvel{self._suffix}")
