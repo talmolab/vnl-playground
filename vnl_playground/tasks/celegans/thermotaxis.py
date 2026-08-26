@@ -89,6 +89,11 @@ _FIELD_MATERIAL = "thermal_field"
 # so adding a field parameter means adding it to the config, to `make_gradient`'s
 # signature and to this tuple -- no other wiring. `gradient_type` is deliberately absent:
 # it is a discrete choice over shapes, not an interval, and is drawn separately.
+# Episodes drawn to measure the start-error distribution when auto-tuning exp_scale.
+# One vmapped `_init_info` and no physics, so this is milliseconds at construction; the
+# resulting mean is accurate to well under the ~1% the tuning grid resolves.
+_EXP_SCALE_SAMPLES = 4096
+
 _GRADIENT_PARAMS = (
     "min_temp",
     "max_temp",
@@ -123,8 +128,8 @@ def default_config() -> config_dict.ConfigDict:
         # reward's exp_scale is tuned against that error (~start error / 1.4, see the
         # note in `reward_terms`) -- retune it against the *mean* start error of the
         # sampled rectangle if you widen these intervals substantially.
-        init_x={"low":0.0, "high":0.0},
-        init_y={"low":0.0, "high":0.0},
+        init_x={"low": 0.0, "high": 0.0},
+        init_y={"low": 0.0, "high": 0.0},
         # Initial heading, IN RADIANS, written to the `free_body_rot` hinge by reset().
         # Same ``low``/``high`` interval convention as init_x/init_y (``low == high`` is
         # deterministic and consumes no randomness). 0 is the model's own spawn
@@ -298,6 +303,17 @@ def default_config() -> config_dict.ConfigDict:
             #
             # Retune if you change gradient steepness (min_temp/max_temp/arena_lx) or
             # the start->setpoint distance: the rule is exp_scale ~= start error / 1.4.
+            #
+            # Or don't, and set exp_scale <= 0 to have the constructor do it. It draws
+            # `_EXP_SCALE_SAMPLES` episodes through the real `_init_info` -- so it sees
+            # every randomized axis at once, on whatever field shapes are enabled -- and
+            # picks the width maximizing the MEAN slope over the start errors that
+            # actually come out. For a deterministic config that is exactly the
+            # `error / sqrt(2)` rule above (2.625 -> 1.856 on this default, vs the 2.0
+            # kept here); for a randomized one it accounts for the spread, which the mean
+            # alone does not. Resolved ONCE, at construction, and written back into the
+            # config: the width must be fixed across episodes or the same state is worth
+            # different amounts in different ones. See `_resolve_exp_scale`.
             "temperature": {"weight": 1.0, "exp_scale": 2.0},
             # Alternative dense channel (registered, off by default): potential-based
             # *progress*, the per-step change in a potential of the error. Telescopes
@@ -584,6 +600,132 @@ class Thermotaxis(celegans_base.CelegansEnv):
             print(
                 f"Target level set (T = {self._setpoint[0]} C) passes through "
                 f"({float(target[0]):.3f}, {float(target[1]):.3f}) cm."
+            )
+
+        # Auto-tune the dense reward's width against this config's start errors, if the
+        # config asked for it. Last, because it draws episodes and so needs every
+        # interval above already resolved.
+        self._resolve_exp_scale()
+
+    # ------------------------------------------------------- exp_scale autotuning
+    def _spawn_centroid_offset(self) -> jp.ndarray:
+        """Planar offset from the spawn point to the body centroid, at heading 0.
+
+        At ``reset`` the worm is in the model's rest pose, so it is rigid: the centroid
+        sits a fixed distance behind the spawn point (~0.05 cm, measured), and a heading
+        rotates that offset about the spawn point rather than moving the worm. One
+        forward pass here therefore gives the reward point for *any* sampled start and
+        heading, which is what lets :meth:`_sample_start_errors` avoid stepping physics.
+        """
+        data = mjx.make_data(
+            self.mj_model,
+            impl=self._config.mujoco_impl,
+            naconmax=self._config.naconmax,
+            njmax=self._config.njmax,
+        )
+        data = self._set_root(data, pos=(0.0, 0.0, 0.0), rot=0.0)
+        return self._body_xy(data)
+
+    def _sample_start_errors(self, n_samples: int) -> np.ndarray:
+        """Start errors ``|T(reward point) - setpoint|`` over ``n_samples`` episodes.
+
+        Draws through :meth:`_init_info` itself rather than re-deriving the field
+        algebraically, so it measures exactly what ``reset`` will produce -- every
+        randomized axis at once (plate range, extent, shape, setpoint, start, heading),
+        for whatever field shapes exist, with no closed form to keep in step with the
+        builders. Only the spawn pose is shortcut, via
+        :meth:`_spawn_centroid_offset`.
+        """
+        infos = jax.vmap(self._init_info)(
+            jax.random.split(jax.random.PRNGKey(0), n_samples)
+        )
+        offset = self._spawn_centroid_offset()
+        cos, sin = jp.cos(infos["start_rot"]), jp.sin(infos["start_rot"])
+        rotated = jp.stack(
+            [cos * offset[0] - sin * offset[1], sin * offset[0] + cos * offset[1]],
+            axis=-1,
+        )
+        xy = infos["start_xy"] + rotated
+        temps = jax.vmap(Gradient.evaluate)(
+            infos["shape_id"],
+            infos["temp_field"],
+            jp.clip(xy, -infos["region"], infos["region"]),
+        )
+        return np.asarray(jp.abs(temps - infos["setpoint"]))
+
+    @staticmethod
+    def _slope_optimal_scale(errors: np.ndarray) -> float:
+        """The gaussian width capturing the most guidance, on average, at these errors.
+
+        The dense ``temperature`` reward is ``w * exp(-(e/s)^2 / 2)``, whose slope
+        magnitude at error ``e`` is ``w * (e / s^2) * exp(-(e/s)^2 / 2)``. Writing
+        ``u = (e / s)^2 / 2`` that is ``w * (2u / e) * exp(-u)``, maximized at ``u = 1``,
+        i.e. the closed form ``s = e / sqrt(2)`` -- the ``start error / 1.4`` rule quoted
+        in ``default_config``.
+
+        Averaging that slope over a *distribution* of start errors does NOT extend the
+        rule, it breaks it: the best attainable slope is ``2 / (e * sqrt(e))``-ish, i.e.
+        it diverges as ``e -> 0``, so any config that sometimes spawns the worm near its
+        target isotherm has the mean dominated by those episodes and the optimum collapses
+        toward zero width -- infinite guidance for the episodes that need none, and none
+        at all for the rest. (Measured: a setpoint spread of 17.5-25 drove it to 0.105.)
+
+        So average the slope *relative to the best achievable at that same error*, which
+        is ``u * exp(1 - u)`` -- scale-free, in [0, 1], and 1 exactly when ``s = e /
+        sqrt(2)``. Maximizing its mean asks "which single width captures the largest
+        average fraction of the guidance available?", episodes spawning on the isotherm
+        contribute ~0 either way instead of dominating, and a single fixed error
+        reproduces the closed form exactly. Solved on a log grid; 512 points resolve well
+        under a percent.
+        """
+        grid = np.geomspace(
+            0.05 * float(np.mean(errors)), 5.0 * float(errors.max()), 512
+        )
+        u = 0.5 * (errors[:, None] / grid[None, :]) ** 2
+        captured = u * np.exp(1.0 - u)  # (n_errors, n_grid), each in [0, 1]
+        return float(grid[int(np.argmax(captured.mean(axis=0)))])
+
+    def _resolve_exp_scale(self) -> None:
+        """Replace ``reward_terms.temperature.exp_scale <= 0`` with a measured value.
+
+        Opt-in, and resolved ONCE here at construction rather than per reset: the width
+        has to be a fixed property of the reward function -- a per-episode width would
+        make the same state worth different amounts in different episodes and hand the
+        critic a moving target.
+
+        The resolved number is written back into the config, so the value a run actually
+        trained with is the value its saved config reports. Note that makes it sticky:
+        reloading a saved config gets the pinned number, not a fresh measurement, which
+        is what reproducibility wants but means re-tuning needs the sentinel put back.
+        """
+        term = self._config.reward_terms.get("temperature", None)
+        if term is None or float(term.get("exp_scale", 1.0)) > 0.0:
+            return
+        errors = self._sample_start_errors(_EXP_SCALE_SAMPLES)
+        mean_err = float(np.mean(errors))
+        if mean_err < 1e-3:
+            raise ValueError(
+                "Cannot auto-tune exp_scale: the mean start error is "
+                f"{mean_err:.2e} C, i.e. the worm spawns essentially on the target "
+                "isotherm, so there is no approach to shape. Move init_x / setpoint "
+                "apart, or set exp_scale explicitly."
+            )
+        term["exp_scale"] = self._slope_optimal_scale(errors)
+        print(
+            f"Auto-tuned temperature.exp_scale = {term['exp_scale']:.3f} from a "
+            f"start error of {mean_err:.3f} +/- {float(np.std(errors)):.3f} C "
+            f"(range {float(np.min(errors)):.3f}-{float(np.max(errors)):.3f}, "
+            f"{_EXP_SCALE_SAMPLES} sampled episodes)."
+        )
+        # A width below the success band means the dense channel is ~flat everywhere the
+        # worm still has work to do -- it only pays once the episode is already won.
+        if term["exp_scale"] < self._success_eps:
+            warnings.warn(
+                f"Auto-tuned exp_scale ({term['exp_scale']:.3f}) is below the "
+                f"reached_setpoint epsilon ({self._success_eps}), so the dense reward "
+                "is essentially flat outside the success band and guides nothing. The "
+                "start error is too small for shaping to matter -- move init_x / "
+                "setpoint apart."
             )
 
     # ----------------------------------------------------------------- helpers
@@ -1065,7 +1207,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 # Not implemented for this walker: consts.TOUCH_SENSORS is empty, so
                 # this contributes zero dimensions. Uncomment once the model has them.
                 # self._get_touch_sensors(data),
-                self._get_origin(data),
+                # self._get_origin(data),
                 self._sense_temperature(data, info) - info["setpoint"],
                 jp.reshape(info["dose"] / float(self._config.thermal.dose_scale), (1,)),
             ]
