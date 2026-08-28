@@ -68,6 +68,7 @@ class Gradient:
         max_temp: jp.ndarray,
         arena_lx: jp.ndarray,
         arena_ly: jp.ndarray,
+        grad_rot: jp.ndarray,
         source_x: jp.ndarray,
         source_y: jp.ndarray,
         source_sigma: jp.ndarray,
@@ -87,9 +88,11 @@ class Gradient:
                 and ``gaussian`` peaks at ``max_temp`` on the source and decays to
                 ``min_temp`` far from it.
             arena_lx, arena_ly: Arena half-extents.
+            grad_rot: Direction of the gradient, in radians off +x. ``linear`` only --
+                a radial shape has no direction to turn. 0 reproduces the v1 field.
             source_x, source_y: Heat-source location for radial shapes. Unused by
                 ``linear``, which has no source -- its field is fixed by the plate's
-                extent and temperature range alone.
+                extent, temperature range and direction alone.
             source_sigma: Width of the radial falloff (gaussian only).
 
         Returns:
@@ -106,6 +109,7 @@ class Gradient:
                 max_temp=max_temp,
                 arena_lx=arena_lx,
                 arena_ly=arena_ly,
+                grad_rot=grad_rot,
                 source_x=source_x,
                 source_y=source_y,
                 source_sigma=source_sigma,
@@ -201,20 +205,37 @@ class Gradient:
     # --------------------------------------------------------------- linear field
     @staticmethod
     def _build_linear(
-        min_temp, max_temp, arena_lx, arena_ly, source_x, source_y, source_sigma
+        min_temp,
+        max_temp,
+        arena_lx,
+        arena_ly,
+        grad_rot,
+        source_x,
+        source_y,
+        source_sigma,
     ):
         """Pack params for a planar gradient pinned to the plate's temperature range.
 
-        ``T(-Lx) = min_temp`` and ``T(+Lx) = max_temp``, so the slope
-        ``(max - min) / (2*Lx)`` and the mid-plate temperature between them fix the
-        field completely -- a linear plate has no source and no anchor to place. v1
-        points along +x (``gy = 0``).
+        The field is ``t_mid + g . xy`` with ``g`` pointing ``grad_rot`` radians off
+        +x, so the isotherms are straight lines perpendicular to ``g`` -- a rotation of
+        the ramp, not a radial field (that is ``gaussian``). ``grad_rot = 0`` reproduces
+        the original +x-pointing v1 field exactly.
+
+        ``|g|`` is normalized by the plate's half-extent measured *along* ``g`` -- the
+        rectangle's support function ``Lx|cos| + Ly|sin|`` -- rather than by ``Lx``, so
+        the plate still spans exactly ``[min_temp, max_temp]`` corner to corner at every
+        angle. Without that the diagonal would reach further than the axis and the
+        effective steepness (and so the start error that ``exp_scale`` is tuned against)
+        would drift with the drawn angle. On a square plate the normalizer still varies
+        with angle; only ``arena_lx == arena_ly`` *and* a disc region would make ``|g|``
+        angle-independent.
         """
-        del arena_ly, source_x, source_y, source_sigma
-        gx = (max_temp - min_temp) / (2.0 * arena_lx)
-        gy = jp.asarray(0.0, dtype=jp.float32)
+        del source_x, source_y, source_sigma
+        cos_t, sin_t = jp.cos(grad_rot), jp.sin(grad_rot)
+        reach = arena_lx * jp.abs(cos_t) + arena_ly * jp.abs(sin_t)
+        mag = (max_temp - min_temp) / (2.0 * reach)
         t_mid = 0.5 * (min_temp + max_temp)
-        return _pack([t_mid, gx, gy])
+        return _pack([t_mid, mag * cos_t, mag * sin_t])
 
     @staticmethod
     def _eval_linear(params, xy):
@@ -236,16 +257,24 @@ class Gradient:
     # ------------------------------------------------------------- gaussian field
     @staticmethod
     def _build_gaussian(
-        min_temp, max_temp, arena_lx, arena_ly, source_x, source_y, source_sigma
+        min_temp,
+        max_temp,
+        arena_lx,
+        arena_ly,
+        grad_rot,
+        source_x,
+        source_y,
+        source_sigma,
     ):
         """Pack params for a radial heat source of peak ``max_temp`` at ``(sx, sy)``.
 
         Decays to ``min_temp`` far away with width ``sigma``, so -- as for ``linear``
         -- the plate's temperature range is exactly ``[min_temp, max_temp]`` and the
         setpoint selects an iso-temperature *ring* around the source rather than the
-        source itself.
+        source itself. ``grad_rot`` is ignored: a radial field has no direction to turn
+        (rotating it about its own source is the identity).
         """
-        del arena_lx, arena_ly
+        del arena_lx, arena_ly, grad_rot
         return _pack([min_temp, max_temp, source_x, source_y, source_sigma])
 
     @staticmethod

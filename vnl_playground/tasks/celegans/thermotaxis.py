@@ -99,6 +99,7 @@ _GRADIENT_PARAMS = (
     "max_temp",
     "arena_lx",
     "arena_ly",
+    "grad_rot",
     "source_x",
     "source_y",
     "source_sigma",
@@ -209,6 +210,25 @@ def default_config() -> config_dict.ConfigDict:
         # somewhere inside it.
         arena_lx={"low": 2.0, "high": 2.0},
         arena_ly={"low": 2.0, "high": 2.0},
+        # Direction the gradient points, IN RADIANS off +x -- `linear` only (a radial
+        # shape has no direction to turn). 0 is the v1 field, exactly.
+        #
+        # This is the strongest of the axes that force gradient SEARCH. With the
+        # direction fixed, "up-gradient" is always world +x: randomizing `init_rot`
+        # only makes the worm find that one direction from a new heading, and it can
+        # still solve the task with a memorized world-frame answer. Draw the direction
+        # per episode and there is no such answer -- the only way to know which way is
+        # warmer is to read the thermal signal, which is the behavior being modeled.
+        #
+        # Costs nothing observationally (T - setpoint means the same at any angle) and
+        # needs no `exp_scale` retune: the worm spawns at the plate centre, where
+        # T = t_mid for every angle, so the start error stays |t_mid - setpoint|. Note
+        # `_build_linear` normalizes |g| by the plate's half-extent along the gradient,
+        # so a rotated draw is a rotation and NOT also a steepness change; on a square
+        # plate |g| is still ~29% smaller on the diagonal than on the axis (the corners
+        # are further out), which is a genuine per-angle steepness difference a disc
+        # region would remove.
+        grad_rot={"low": 0.0, "high": 0.0},
         # Heat-source location, for RADIAL shapes only -- `linear` has no source and
         # ignores it.
         source_x={"low": 0.0, "high": 0.0},
