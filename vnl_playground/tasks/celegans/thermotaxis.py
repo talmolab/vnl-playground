@@ -94,6 +94,15 @@ _FIELD_MATERIAL = "thermal_field"
 # resulting mean is accurate to well under the ~1% the tuning grid resolves.
 _EXP_SCALE_SAMPLES = 4096
 
+# Candidate start positions drawn per episode when `min_start_error_eps > 0`. A fixed
+# batch rather than a `lax.while_loop`: reset is vmapped over thousands of envs, and a
+# while_loop's trip count there is set by the unluckiest env in the batch, whereas this
+# costs the same handful of field evaluations every time. 16 is far more than the
+# measured reject rate needs (~20% of draws land too close on the widest configs, so
+# all-16-fail is ~1e-11); a config that somehow rejects every candidate falls back to
+# the farthest one rather than spawning inside the band.
+_START_CANDIDATES = 16
+
 _GRADIENT_PARAMS = (
     "min_temp",
     "max_temp",
@@ -131,6 +140,30 @@ def default_config() -> config_dict.ConfigDict:
         # sampled rectangle if you widen these intervals substantially.
         init_x={"low": 0.0, "high": 0.0},
         init_y={"low": 0.0, "high": 0.0},
+        # Minimum start error, as a MULTIPLE of the `reached_setpoint` epsilon: the worm
+        # must spawn at least this many success-bands away from its target isotherm.
+        # 0 disables the constraint (spawn wherever init_x/init_y landed).
+        #
+        # Without it, a randomized start over a plate-sized rectangle spawns the worm
+        # ALREADY INSIDE the success band a substantial fraction of the time (measured:
+        # ~10% for init_x/init_y = +/-1.9 with setpoint spanning 15-25). Those episodes
+        # hand out `reached_setpoint` for holding still, so the bonus stops being
+        # evidence the worm navigated anywhere -- the success metric reads healthy while
+        # the policy has learned nothing, and the dense channel spends its gradient on
+        # states that need no guidance. 2 epsilon keeps the spawn a full band clear of
+        # the isotherm, so reaching it always requires actually moving.
+        #
+        # Implemented by rejection over `_START_CANDIDATES` draws, so it costs a fixed
+        # number of field evaluations and leaves init_x/init_y meaning what they say --
+        # the sampled rectangle, minus the slab around this episode's isotherm.
+        #
+        # The test is applied at the ROOT, where init_x/init_y place the worm, while the
+        # reward is scored at the body centroid ~0.05 cm behind it. So the error at the
+        # reward point can be up to that offset * the gradient slope below this bound
+        # (~0.125 C on the default field) -- immaterial at the 2-epsilon default, which
+        # still clears the band by ~0.875 C, but do not shrink this below ~1 epsilon
+        # expecting the reward point to honour it exactly.
+        min_start_error_eps=2.0,
         # Initial heading, IN RADIANS, written to the `free_body_rot` hinge by reset().
         # Same ``low``/``high`` interval convention as init_x/init_y (``low == high`` is
         # deterministic and consumes no randomness). 0 is the model's own spawn
@@ -555,6 +588,12 @@ class Thermotaxis(celegans_base.CelegansEnv):
             self._config.termination_criteria.get("reached_setpoint", {}).get(
                 "epsilon", 0.0
             )
+        )
+        # Minimum spawn distance from the target isotherm, in degrees, resolved against
+        # that same epsilon so the two cannot drift apart. Static, so `_init_info`'s
+        # rejection branch is decided at trace time.
+        self._min_start_err = (
+            float(self._config.min_start_error_eps) * self._success_eps
         )
 
         # First-order RC sensor-response lag (opt-in; sensor_tau <= 0 disables it).
@@ -1021,7 +1060,29 @@ class Thermotaxis(celegans_base.CelegansEnv):
         region = jp.stack([plate["arena_lx"], plate["arena_ly"]]).astype(jp.float32)
 
         setpoint = sample_interval(self._setpoint, setpoint_key)
-        start_xy = sample_intervals((self._init_x, self._init_y), start_key)
+        if self._min_start_err > 0.0:
+            # Rejection-sample the spawn so the worm never starts inside (or within a
+            # band of) its target isotherm -- see `min_start_error_eps`. Drawing the
+            # candidates from splits of `start_key` keeps every other stream untouched.
+            cand_keys = jax.random.split(start_key, _START_CANDIDATES)
+            cands = jax.vmap(
+                lambda k: sample_intervals((self._init_x, self._init_y), k)
+            )(cand_keys)
+            errs = jp.abs(
+                jax.vmap(
+                    lambda p: Gradient.evaluate(
+                        shape_id, params, jp.clip(p, -region, region)
+                    )
+                )(cands)
+                - setpoint
+            )
+            ok = errs >= self._min_start_err
+            # First qualifying candidate, or -- if a config rejects all of them -- the
+            # farthest one, which is the best available rather than a silent violation.
+            idx = jp.where(jp.any(ok), jp.argmax(ok), jp.argmax(errs))
+            start_xy = cands[idx]
+        else:
+            start_xy = sample_intervals((self._init_x, self._init_y), start_key)
         start_rot = sample_interval(self._init_rot, rot_key)
         return {
             "start_xy": start_xy,
