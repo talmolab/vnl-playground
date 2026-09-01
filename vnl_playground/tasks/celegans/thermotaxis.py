@@ -297,6 +297,19 @@ def default_config() -> config_dict.ConfigDict:
             cold_tol=4.0,
             dose_scale=30.0,  # divides the dose to make the observed value O(1)
         ),
+        # What SUCCESS means: the band the run is scored on, in one place. Read by the
+        # `success/*` metrics, the `min_start_error_eps` spawn constraint and the
+        # (optional) `reached_setpoint` termination.
+        #
+        # `epsilon` is the half-width in degrees; `hold_steps` is how many CONSECUTIVE
+        # control steps inside it count as having reached the setpoint.
+        #
+        # `epsilon` is shared with the `in_band` reward -- paying for one band and
+        # scoring on another is a mismatch, not a feature. `hold_steps` is NOT: holding
+        # is a scoring criterion, not a payment condition (see the note on that term),
+        # so changing it retunes what counts as success without touching what the agent
+        # is paid for.
+        success=dict(epsilon=0.5, hold_steps=20),
         # observation realism knobs (all OFF by default, and independent of each
         # other): obs_noise_std = additive white noise; obs_delay = pure transport
         # delay in control steps (<= max_obs_delay); sensor_tau = first-order thermal
@@ -367,7 +380,7 @@ def default_config() -> config_dict.ConfigDict:
             # alone does not. Resolved ONCE, at construction, and written back into the
             # config: the width must be fixed across episodes or the same state is worth
             # different amounts in different ones. See `_resolve_exp_scale`.
-            "temperature": {"weight": 1.0, "exp_scale": 2.0},
+            "temperature": {"weight": 1.0, "exp_scale": -1.0},
             # Alternative dense channel (registered, off by default): potential-based
             # *progress*, the per-step change in a potential of the error. Telescopes
             # over a trajectory, so unlike `temperature` it cannot be farmed by
@@ -387,23 +400,55 @@ def default_config() -> config_dict.ConfigDict:
             # Graded cost for sitting outside the thermal tolerance band (see
             # `thermal` above). OFF by default.
             "thermal_stress": {"weight": 0.0},
+            # Per-step bonus for every control step the reward point sits within
+            # `success.epsilon` of the setpoint. This is what replaced the terminating
+            # success: the worm is paid to GET to the isotherm and STAY on it, for as
+            # long as it can hold, instead of being paid once and having the episode cut
+            # short.
+            #
+            # That removes the farming problem the `termination_bonus` note below was
+            # written to solve, and removes it structurally rather than by tuning.
+            # Hovering just outside the band used to beat succeeding, because success
+            # ended the episode and forfeited the remaining `temperature` reward; now
+            # being inside the band strictly dominates being outside it (you collect
+            # `temperature` either way, plus this on top), and nothing ends. There is no
+            # longer a bonus that has to out-value the rest of the episode, so no
+            # weight >= w/(1-gamma) constraint and no gamma dependence.
+            #
+            # Sized at 1.0 = the `temperature` weight, so being in the band is worth
+            # about double a step just outside it. Raise it to sharpen the preference
+            # for tracking over merely being close.
+            #
+            # NOTE this deliberately does NOT read `success.hold_steps`. Holding is a
+            # success *criterion*, not a payment condition, and the two must not be
+            # conflated: a bonus paid once after N consecutive in-band steps is farmable
+            # by leaving and re-entering to re-arm it, which is precisely the exploit
+            # the old terminating success avoided only by ending the episode. Paying per
+            # step removes the exploit structurally -- there is no one-time payout to
+            # re-trigger, leaving stops the stream that same step, and returning resumes
+            # it. (A hold used as a *barrier* -- earn nothing until N, then stream --
+            # would also be safe, but it adds a cliff and a counter the policy has to
+            # model for no benefit here.)
+            #
+            # The band itself IS shared with `success.epsilon` -- being paid for one
+            # band and scored on another is a mismatch worth avoiding, and only
+            # `hold_steps` needed separating.
+            "in_band": {"weight": 1.0},
             # Configurable terminal reward/penalty added on the step a termination
             # fires. Keys must be termination names; +ve = bonus, -ve = penalty. This
             # is the single place to tune per-termination bonuses.
             #
-            # KEEP reached_setpoint >= temperature weight / (1 - gamma). `temperature`
-            # is a positive per-step reward, so hovering just OUTSIDE the success band
-            # collects ~weight every remaining step (err 0.6 pays 0.997 of what err 0
-            # does) while succeeding ENDS the episode and forfeits the rest. Hovering is
-            # worth weight/(1-gamma) in discounted return -- 20 at gamma=0.95, 100 at
-            # gamma=0.99 -- so a smaller bonus pays the agent to dither in and out of the
-            # band, resetting the hold counter to avoid ever terminating. 100 keeps
-            # "succeed" the better option for every discount used in this repo; raise it
-            # if you train with gamma > 0.99, and drop it to ~30 if you switch the dense
-            # channel back to the (non-farmable) `progress` term.
+            # Keys must be names of ENABLED terminations -- a key with no matching
+            # entry in `termination_criteria` has no flag to read and will KeyError.
+            #
+            # `reached_setpoint` is deliberately absent: success no longer terminates,
+            # so it has no terminal step to pay out on. Its replacement is the per-step
+            # `in_band` term above. If you re-enable the termination, add its bonus back
+            # here AND set `in_band` weight to 0 -- running both pays for the same event
+            # twice, and the old "bonus >= weight/(1-gamma)" rule applies again, since a
+            # terminating success once more forfeits the rest of the episode.
             "termination_bonus": {
                 "bonuses": {
-                    "reached_setpoint": 100.0,  # success
                     "out_of_bounds": -10.0,  # left the thermal region
                     "nan": 0.0,
                 }
@@ -422,7 +467,12 @@ def default_config() -> config_dict.ConfigDict:
             # setpoint for `hold_steps` consecutive control steps, i.e. the worm has to
             # *track* the isotherm rather than brush across it once. hold_steps=0 or 1
             # both reduce to the old fire-on-first-contact behavior.
-            "reached_setpoint": {"epsilon": 0.5, "hold_steps": 20},
+            #
+            # OFF by default: success is now a per-step REWARD (`in_band`) and a logged
+            # METRIC (`success/*`), not an episode ending -- see the `success` block.
+            # Re-enable by adding it back here; it reads its epsilon/hold_steps from
+            # that block, so it needs no arguments and cannot drift from the reward.
+            # "reached_setpoint": {},
             # Left the thermal region. With require_all_bodies the episode only ends
             # once EVERY body segment is outside |x| > Lx + margin / |y| > Ly + margin
             # (with (Lx, Ly) = this episode's drawn extent), so a worm hanging half off the
@@ -576,19 +626,23 @@ class Thermotaxis(celegans_base.CelegansEnv):
             .get("bonuses", {})
             .values()
         )
+        # `in_band` is per-step like `temperature`, so it scales with the horizon too.
+        # The best episode now tracks the isotherm rather than ending on it, so this is
+        # the term that sets the ceiling; there is no terminating success to add.
+        in_band_weight = float(
+            self._config.reward_terms.get("in_band", {}).get("weight", 0.0)
+        )
         self.max_reward = (
-            temperature_weight * int(self._config.episode_length)
+            (temperature_weight + in_band_weight) * int(self._config.episode_length)
             + progress_weight
             + max([0.0] + [float(bonus) for bonus in bonuses])
         )
 
-        # The in-band counter is advanced in step() (terminations are pure reads of
-        # info), so the success epsilon is cached here.
-        self._success_eps = float(
-            self._config.termination_criteria.get("reached_setpoint", {}).get(
-                "epsilon", 0.0
-            )
-        )
+        # The success band, from the one place that defines it (`config.success`). The
+        # in-band counter is advanced in step() (terminations and rewards are pure reads
+        # of info), so both are cached here.
+        self._success_eps = float(self._config.success.epsilon)
+        self._success_hold = max(int(self._config.success.hold_steps), 1)
         # Minimum spawn distance from the target isotherm, in degrees, resolved against
         # that same epsilon so the two cannot drift apart. Static, so `_init_info`'s
         # rejection branch is decided at trace time.
@@ -1108,6 +1162,12 @@ class Thermotaxis(celegans_base.CelegansEnv):
             # consecutive control steps spent inside the success band.
             "dose": jp.asarray(0.0, dtype=jp.float32),
             "in_band_steps": jp.asarray(0, dtype=jp.int32),
+            # Latched "has held the band for `success.hold_steps` at some point this
+            # episode". Latched rather than instantaneous because nothing terminates on
+            # it any more: without the latch the metric would report where the worm is
+            # now, not whether it ever got there, and a worm that reached the isotherm
+            # and drifted off would log as a failure.
+            "reached": jp.asarray(False),
             "prev_action": self.null_action(),
             "action": self.null_action(),
         }
@@ -1160,6 +1220,13 @@ class Thermotaxis(celegans_base.CelegansEnv):
         # body), not the head, matching what the term will measure.
         info["max_err"] = self._field_max_error(info)
         info["prev_err"] = self._temp_error(data, info)
+        # Seed the in-band counter from the spawn state, so frame 0 reports the band it
+        # is actually in rather than a zero that step() only corrects on frame 1. Moot
+        # under the default `min_start_error_eps` (which forbids spawning in the band),
+        # but keeps `in_band` / `success/in_band` honest when that constraint is off.
+        info["in_band_steps"] = jp.astype(
+            info["prev_err"] < self._success_eps, jp.int32
+        )
 
         metrics: Dict[str, Any] = {}
         obs = self._get_obs(data, info)
@@ -1220,6 +1287,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
         in_band = self._temp_error(data, info) < self._success_eps
         info["in_band_steps"] = jp.where(in_band, info["in_band_steps"] + 1, 0).astype(
             jp.int32
+        )
+        info["reached"] = jp.logical_or(
+            info["reached"], info["in_band_steps"] >= self._success_hold
         )
 
         obs = self._get_obs(data, info)
@@ -1424,6 +1494,38 @@ class Thermotaxis(celegans_base.CelegansEnv):
         ] = total
         return total
 
+    @_registry.reward("in_band")
+    def _in_band_bonus(self, data, info, metrics, weight) -> float:
+        """Per-step bonus while the reward point is inside the success band.
+
+        Pays ``weight`` on every control step with ``|T(body) - setpoint| <
+        success.epsilon``, from the first such step. No hold requirement, by design --
+        see the config note: a payout gated on N consecutive steps is farmable by
+        leaving and re-entering to re-arm it, whereas a per-step stream has nothing to
+        re-arm. ``success.hold_steps`` therefore governs the metric and the optional
+        termination only, never this.
+
+        Reads ``in_band_steps > 0`` rather than recomputing the error, which is the same
+        test: ``step`` advances that counter with exactly this comparison (and ``reset``
+        seeds it from the spawn), so the band paid for is the band scored, by
+        construction.
+
+        Also the single place the ``success/*`` metrics are written, so they exist
+        whether or not the ``reached_setpoint`` termination is enabled and whether or
+        not this term's weight is zero (a zero weight still logs, it just pays nothing).
+        ``success/in_band`` is instantaneous occupancy -- summed by brax's EvalWrapper
+        it reads as steps spent on the isotherm -- and ``success/reached_setpoint`` is
+        the latched "ever held it for ``hold_steps``", the closest thing to the old
+        terminating success flag.
+        """
+        del data
+        in_band = info["in_band_steps"] > 0
+        bonus = weight * jp.astype(in_band, jp.float32)
+        metrics["rewards/in_band"] = metrics["rewards/in_band/per_step"] = bonus
+        metrics["success/in_band"] = jp.astype(in_band, float)
+        metrics["success/reached_setpoint"] = jp.astype(info["reached"], float)
+        return bonus
+
     @_registry.reward("control")
     def _control_cost(self, data, info, metrics, weight) -> float:
         """Cost for control effort (action magnitude)."""
@@ -1458,7 +1560,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
 
     # ------------------------------------------------------------- terminations
     @_registry.termination("reached_setpoint")
-    def _reached_setpoint(self, data, info, epsilon, hold_steps=0) -> bool:
+    def _reached_setpoint(self, data, info) -> bool:
         """Success: the body held within ``epsilon`` of the setpoint for ``hold_steps``.
 
         Reads the consecutive in-band counter advanced in :meth:`step` (``epsilon`` is
@@ -1467,9 +1569,14 @@ class Thermotaxis(celegans_base.CelegansEnv):
         closes the exploit where a single head flick through the band ends the episode
         with the body still outside it. ``hold_steps`` of 0 or 1 both reduce to
         terminating on first contact.
+
+        OFF by default -- success is the per-step ``in_band`` reward and the
+        ``success/*`` metrics instead. Takes no arguments: epsilon and hold_steps come
+        from ``config.success``, the same values the reward and the metrics use, so
+        re-enabling this cannot silently score a different band than it pays for.
         """
-        del data, epsilon
-        return info["in_band_steps"] >= max(int(hold_steps), 1)
+        del data
+        return info["reached"]
 
     @_registry.termination("thermal_dose")
     def _thermal_dose(self, data, info, max_dose) -> bool:
