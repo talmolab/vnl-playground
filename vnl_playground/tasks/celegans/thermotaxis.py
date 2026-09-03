@@ -7,11 +7,27 @@ temperature and must locomote to the location whose temperature matches a target
 ``setpoint`` (biologically, its preferred cultivation temperature).
 
 Reward is a per-step gaussian proximity on the temperature error
-``|T(worm) - setpoint|`` plus a large bonus for holding the setpoint; a
+``|T(worm) - setpoint|`` plus a per-step bonus for sitting on the setpoint; a
 potential-based *progress* term and optional thermal-stress/control/energy costs are
-available. Episodes terminate when the worm holds the setpoint for
-``hold_steps``, leaves the thermal region (out of bounds), or produces NaNs. The
-training harness enforces the fixed step budget via ``episode_length``.
+available. Nothing geometric ends an episode: ``nan`` is the only termination on by
+default, so the fixed ``episode_length`` step budget the training harness enforces is
+what ends a run. Leaving the plate is a *reversible* mistake rather than a terminal
+one, which is what the field outside the plate is built to make true.
+
+Outside the plate the field is neither cut off nor held flat: the plate's temperature
+*anomaly* decays as an isotropic gaussian of width ``outside_sigma`` toward an ambient
+temperature ``ambient_drop`` plate-spans below ``min_temp``. An escaped worm therefore
+still reads a gradient pointing back at the plate, falling off equally in every
+direction -- no escape direction pays, and there is no flat dead zone until several
+sigma out. Two consequences worth knowing. The target level set ``T = setpoint``
+continues off the plate wherever it meets the edge -- not an exploit but what *any*
+continuous extension of the field does, since the isotherm cannot stop at a boundary
+that is no longer there; ``outside_sigma`` sets how far that halo reaches (~0.57 cm past
+the hot edge on the defaults). And the temperature is continuous but not smooth across
+the edge: the gaussian's slope vanishes at zero distance, so the return gradient starts
+at nothing right at the boundary, peaks one sigma out and dies by three. The worm
+therefore senses no jump crossing the edge, but a moment of flatness before the field
+starts pulling it back.
 
 Two asymmetries are deliberate. The agent *senses* temperature at the head, as the
 animal does, but the reward and the success test are evaluated at the body centroid --
@@ -22,8 +38,9 @@ accumulated and observed, but by default costs nothing and ends nothing.
 
 The arena is the shared :data:`consts.ARENA_XML_PATH` plane, so contact geometry,
 resting height and every proprioceptive input are identical to the other C. elegans
-tasks; the worm cannot fall off, hence the planar out-of-bounds termination rather
-than a z-threshold one.
+tasks; the worm cannot fall off. With nothing terminating on the plate edge either,
+the "region" is now a purely *thermal* construct -- the rectangle the gradient is
+pinned to ``[min_temp, max_temp]`` over -- rather than a boundary.
 
 The plate and the worm are configured separately, and the goal falls out of the two.
 The plate parameters describe its *physics* only -- temperature range, extent,
@@ -45,7 +62,8 @@ and compiles to a constant). The knobs sit flat next to each other, the worm's a
 plate's alike: the planar start is one interval per axis (``init_x`` / ``init_y``), the
 heading one more in radians (``init_rot``), the worm's setpoint one more in degrees
 (``setpoint``), and the plate contributes ``min_temp`` / ``max_temp``, ``arena_lx`` /
-``arena_ly``, ``source_x`` / ``source_y`` and ``source_sigma``. Coordinates are two
+``arena_ly``, ``source_x`` / ``source_y``, ``source_sigma`` and the two knobs of the
+outside falloff, ``outside_sigma`` / ``ambient_drop``. Coordinates are two
 named intervals rather than an ``(x, y)`` pair precisely so the rule stays exact -- a
 bare ``(2.0, 2.0)`` could be read as either a point or a pair of bounds. The one
 differently-shaped knob is ``gradient_type``, a discrete choice, which is always a
@@ -71,6 +89,7 @@ from mujoco import mjx
 from mujoco_playground._src import mjx_env
 
 from vnl_playground.tasks.celegans import base as celegans_base
+from vnl_playground.tasks.celegans import consts
 from vnl_playground.tasks.celegans.gradients import Gradient
 from vnl_playground.tasks.reward_registry import RewardRegistry
 from vnl_playground.tasks.utils import (
@@ -83,6 +102,26 @@ _registry = RewardRegistry()
 
 # Name of the texture + material the renderer bakes the thermal field into.
 _FIELD_MATERIAL = "thermal_field"
+
+# How far past the plate every view extends, in `outside_sigma` widths. The field is
+# ~flat at ambient beyond ~3 sigma, so 2 shows the whole navigable falloff -- the band
+# the worm can actually sense its way back through -- without wasting frame on it.
+_RENDER_FALLOFF_SIGMAS = 2.0
+
+# Marker sites dotting the plate edge in the rendered model: their spacing in WORM
+# LENGTHS, their radius as a fraction of that spacing, their site group (3 is the worm
+# marker), and a cap on how many the render model will add. The cap only binds on a
+# plate very large relative to the worm -- 0.5 worm lengths around the default +/-2 cm
+# plate is ~340 sites -- and thins the spacing uniformly rather than truncating an edge.
+# Near clipping plane of the render-only model, as a fraction of the model's extent
+# (MuJoCo's `vis.map.znear`). The default 0.01 puts it 0.4 mm out on an arena-scale
+# model -- exactly where the zoomed worm cameras sit.
+_RENDER_ZNEAR_FRACTION = 1e-4
+
+_BOUNDARY_SITE_SPACING = 0.5
+_BOUNDARY_SITE_RADIUS = 0.15
+_BOUNDARY_SITE_GROUP = 4
+_MAX_BOUNDARY_SITES = 1200
 
 # The env config keys that describe the plate, in the order `reset` draws them. Each is
 # a low/high interval and each is passed to `Gradient.make_gradient` by this same name,
@@ -113,6 +152,14 @@ _GRADIENT_PARAMS = (
     "source_y",
     "source_sigma",
 )
+
+# The knobs of the field OUTSIDE the plate, in the order `reset` draws them. Same
+# low/high interval convention as everything else, but deliberately not part of
+# `_GRADIENT_PARAMS`: they are not arguments of any field shape. The shapes describe the
+# plate; how the plate's anomaly falls off over the surrounding table is the same for
+# every shape, and is applied by `_field_temp` here rather than inside the gradient
+# module -- which is also what keeps `Gradient.evaluate` free of the region extent.
+_OUTSIDE_PARAMS = ("outside_sigma", "ambient_drop")
 
 
 def default_config() -> config_dict.ConfigDict:
@@ -230,19 +277,59 @@ def default_config() -> config_dict.ConfigDict:
         min_temp={"low": 15.0, "high": 15.0},
         max_temp={"low": 25.0, "high": 25.0},
         # Half-extents of the *thermal region*, a subregion of the (effectively
-        # infinite) arena plane. The gradient is only defined here; outside, the
-        # temperature is held at the value on the region boundary.
+        # infinite) arena plane. This is where the gradient is pinned to
+        # [min_temp, max_temp]; outside it the field decays (see `outside_sigma`).
         #
         # This is a genuine per-episode plate size, not just a slope knob: the sampled
-        # extent is stored in `info["region"]` and is what clamps the field, bounds the
-        # potential and decides `out_of_bounds`, so a smaller draw is a smaller plate
-        # with a steeper gradient rather than a steeper gradient ramping on past
-        # min/max_temp. Only the RENDERED floor and the model geometry use the static
-        # upper bound (they are built once, at construction), so a randomized extent
-        # renders as the largest plate with the episode's out-of-bounds boundary
-        # somewhere inside it.
+        # extent is stored in `info["region"]` and is what the field is fitted to and
+        # what bounds the potential, so a smaller draw is a smaller plate with a steeper
+        # gradient rather than a steeper gradient ramping on past min/max_temp. Only the
+        # RENDERED floor and the model geometry use the static upper bound (they are
+        # built once, at construction), so a randomized extent renders as the largest
+        # plate with the episode's own plate edge somewhere inside it.
         arena_lx={"low": 2.0, "high": 2.0},
         arena_ly={"low": 2.0, "high": 2.0},
+        # ------------------------------------------------- the field OUTSIDE the plate
+        # The plate does not end the world and does not end an episode. Off the plate
+        # the temperature is
+        #     T(xy) = T_amb + (T(edge nearest xy) - T_amb) * exp(-d^2 / (2 * sigma^2))
+        # with `d` the distance to the plate rectangle -- an isotropic gaussian falloff
+        # of the plate's anomaly toward an ambient temperature, so every escape
+        # direction decays the same way and the gradient out there always points back at
+        # the plate. Inside the plate d = 0 and this is exactly the plate's own field, so
+        # nothing about the task on the plate changed.
+        #
+        # This replaced a hard boundary: the field used to be CLAMPED outside (flat at
+        # the edge temperature, so an escaped worm had no signal at all) and an
+        # `out_of_bounds` termination ended the episode instead. Both are gone -- see
+        # `termination_criteria`.
+        #
+        # `outside_sigma` is the falloff length in cm, i.e. how far off the plate a
+        # usable gradient reaches: the return slope is 0 at the edge itself, peaks at
+        # d = sigma and is dead by ~3 sigma. 1.0 is half the default plate half-extent,
+        # which puts the navigable band (2 sigma, what rendering draws) at the plate's
+        # own size and the peak return slope at 3 C/cm one sigma off the cold edge --
+        # the plate's own steepness -- rising to 9 off the hot edge, where the anomaly
+        # being faded is three times larger.
+        outside_sigma={"low": 1.0, "high": 1.0},
+        # How far below the plate's coldest temperature the outside decays to, in units
+        # of the plate's own span: T_amb = min_temp - ambient_drop * (max_temp -
+        # min_temp), evaluated per episode from that episode's drawn range.
+        #
+        # It has to be > 0. At 0 the outside decays to `min_temp`, which is exactly the
+        # temperature on the cold edge -- so a worm that leaves on the cold side is back
+        # in a flat dead zone, the failure this whole mechanism exists to remove. 0.5
+        # puts ambient at 10 C on the default plate, i.e. an escaped worm's error
+        # saturates at 12.5 C against the 7.5 C worst case on the plate itself, and the
+        # observed `T - setpoint` channel now ranges over ~[-12.5, +2.5] instead of
+        # [-7.5, +2.5]. Raising it strengthens the pull home and widens that range.
+        #
+        # NOTE what this cannot do: the setpoint sits INSIDE [min_temp, max_temp], so
+        # leaving the hot edge and decaying toward anything colder must cross the
+        # setpoint somewhere outside. That off-plate stretch of the target isotherm is
+        # inherent to extending the field at all (it is the same level set, continued),
+        # not a bug in this choice -- shrink `outside_sigma` to pull it in.
+        ambient_drop={"low": 0.5, "high": 0.5},
         # Direction the gradient points, IN RADIANS off +x -- `linear` only (a radial
         # shape has no direction to turn). 0 is the v1 field, exactly.
         #
@@ -309,6 +396,17 @@ def default_config() -> config_dict.ConfigDict:
         # is a scoring criterion, not a payment condition (see the note on that term),
         # so changing it retunes what counts as success without touching what the agent
         # is paid for.
+        #
+        # Four metrics come out of this band, each shaped for the sum-over-episode
+        # aggregation the eval wrapper applies (see `_in_band_bonus`):
+        #   success/entered_band        -> 1/0 per episode; its mean is the % OF
+        #                                  EPISODES that ever entered the band at all
+        #   success/reached_setpoint    -> 1/0 per episode; its mean is the % OF
+        #                                  EPISODES that ever held the band `hold_steps`
+        #   success/in_band             -> NUMBER OF STEPS spent in the band
+        #   success/in_band/per_step    -> % OF TIME in the band (steps in band / steps)
+        # The two flags differ only in the hold, so `entered_band` moves first in
+        # training and the gap between them is the cost of not being able to stay.
         success=dict(epsilon=0.5, hold_steps=20),
         # observation realism knobs (all OFF by default, and independent of each
         # other): obs_noise_std = additive white noise; obs_delay = pure transport
@@ -447,9 +545,13 @@ def default_config() -> config_dict.ConfigDict:
             # here AND set `in_band` weight to 0 -- running both pays for the same event
             # twice, and the old "bonus >= weight/(1-gamma)" rule applies again, since a
             # terminating success once more forfeits the rest of the episode.
+            #
+            # `out_of_bounds` is gone with its termination (see `termination_criteria`):
+            # leaving the plate is no longer an event, it is a place with a worse
+            # temperature and a gradient pointing home. If you re-enable that
+            # termination, put its penalty back here.
             "termination_bonus": {
                 "bonuses": {
-                    "out_of_bounds": -10.0,  # left the thermal region
                     "nan": 0.0,
                 }
             },
@@ -473,13 +575,29 @@ def default_config() -> config_dict.ConfigDict:
             # Re-enable by adding it back here; it reads its epsilon/hold_steps from
             # that block, so it needs no arguments and cannot drift from the reward.
             # "reached_setpoint": {},
-            # Left the thermal region. With require_all_bodies the episode only ends
-            # once EVERY body segment is outside |x| > Lx + margin / |y| > Ly + margin
-            # (with (Lx, Ly) = this episode's drawn extent), so a worm hanging half off the
-            # plate keeps going; margin adds further slack on top of that.
-            # NOTE: the field is clamped outside the region, so an escaped worm has no
-            # gradient to navigate back with -- keep the margin modest.
-            "out_of_bounds": {"margin": 0.0, "require_all_bodies": True},
+            # Left the thermal region -- OFF by default, and the reason the field now
+            # extends past the plate. It was a cliff at a boundary the worm cannot see:
+            # the field was clamped flat outside, so a worm that wandered off had no
+            # gradient to come back with and the only way to resolve the episode was to
+            # end it (with a -10 penalty). Now the plate's anomaly decays isotropically
+            # outside (see `outside_sigma` / `ambient_drop`), so wandering off is a
+            # recoverable navigation error the worm can sense its way out of, and a
+            # random-heading start no longer risks ending the episode before it begins.
+            #
+            # Still registered and re-enabled by adding it back here (it takes `margin`
+            # and `require_all_bodies`); add a matching `termination_bonus` entry with
+            # it if you want the penalty back too.
+            #
+            # Leaving is still MEASURED whether or not it terminates, by the `region/*`
+            # metrics (see `_is_done`), on the same sum-over-episode convention as
+            # `success/*`:
+            #   region/left_plate        -> 1/0 per episode; its mean is the % OF
+            #                               EPISODES that ever left the plate
+            #   region/off_plate         -> NUMBER OF STEPS spent off the plate
+            #   region/off_plate/per_step-> % OF TIME off the plate
+            # Those test the reward point against the bare region, so they are looser
+            # than this termination's all-bodies-plus-margin predicate on purpose.
+            # "out_of_bounds": {"margin": 0.0, "require_all_bodies": True},
             "nan": {},
             # "thermal_dose": {"max_dose": 30.0},  # opt-in: see `thermal` above
         },
@@ -498,10 +616,12 @@ class Thermotaxis(celegans_base.CelegansEnv):
     (0.01 cm/s over a 200 s / 2000-step episode), with ample margin at average speed.
     If you change ``init_x`` / ``setpoint`` / ``arena_lx`` / ``episode_length``,
     keep a direct traversal comfortably inside the episode -- otherwise every step is
-    net-negative and the agent's best move becomes ending the episode early by failing
-    (the negative out_of_bounds entry in the ``termination_bonus`` reward discourages
-    that; keep its magnitude >= ``time`` * ``episode_length``). With ``time`` at 0,
-    discounting already supplies the "sooner is better" pressure.
+    net-negative and the agent's best move becomes ending the episode early by failing.
+    Note there is no geometric termination left to fail *into* (see
+    ``termination_criteria``), so with a ``time`` cost enabled the only exit is ``nan``;
+    if you re-enable a terminating failure, give it a ``termination_bonus`` penalty of
+    magnitude >= ``time`` * ``episode_length``. With ``time`` at 0, discounting already
+    supplies the "sooner is better" pressure.
     """
 
     _registry = _registry
@@ -533,6 +653,30 @@ class Thermotaxis(celegans_base.CelegansEnv):
             for name in _GRADIENT_PARAMS
         }
         self._shape_candidates = Gradient.candidate_types(self._config.gradient_type)
+        # The falloff off the plate, resolved the same way. Validated here rather than
+        # per episode: a zero width divides by zero in `_field_temp`, and a zero drop
+        # puts the ambient temperature exactly on the cold edge, which reinstates the
+        # flat dead zone this falloff exists to remove.
+        self._outside = {
+            name: resolve_interval(self._config[name], name)
+            for name in _OUTSIDE_PARAMS
+        }
+        if self._outside["outside_sigma"][0] <= 0.0:
+            raise ValueError(
+                f"outside_sigma must be > 0 (got {list(self._outside['outside_sigma'])});"
+                " it is the gaussian falloff length off the plate, in cm."
+            )
+        if self._outside["ambient_drop"][0] < 0.0:
+            raise ValueError(
+                f"ambient_drop must be >= 0 (got {list(self._outside['ambient_drop'])});"
+                " it is how far BELOW min_temp the field decays, in plate spans."
+            )
+        if self._outside["ambient_drop"][0] == 0.0:
+            warnings.warn(
+                "ambient_drop=0 decays the field to min_temp outside the plate, i.e. to "
+                "the cold edge's own temperature -- a worm leaving on the cold side "
+                "sees a flat field and has no gradient to navigate back with."
+            )
 
         # ConfigDict annoyingly sorts dictionary by keys
         friction = [
@@ -584,10 +728,14 @@ class Thermotaxis(celegans_base.CelegansEnv):
         self._spec.worldbody.add_light(pos=[0, 0, 10], dir=[0, 0, -1])
 
         # NOTE: the floor geom is deliberately left exactly as the shared arena defines
-        # it. The thermal region is a task-level construct (a gradient plus an
-        # out-of-bounds boundary), not a physical edge, so contact geometry, resting
+        # it. The thermal region is a task-level construct (where the gradient is pinned
+        # to its temperature range), not a physical edge, so contact geometry, resting
         # height and every proprioceptive input match the other C. elegans tasks.
-        lx, ly = self._region_extent()
+        #
+        # Sized against the FIELD extent, not the plate: that is what the overhead camera
+        # frames, so a marker scaled to the plate would shrink on screen by exactly the
+        # ratio between the two.
+        lx, ly = self._field_extent()
 
         # Visual marker site on the worm so a top-down MuJoCo render still shows the
         # ~mm worm. In a dedicated group (3, hidden by default) so render() can isolate
@@ -601,6 +749,11 @@ class Thermotaxis(celegans_base.CelegansEnv):
         worm_site.group = 3
 
         self.compile()
+
+        # Head-to-tail distance in the rest pose, the natural unit for anything sized
+        # against the animal -- currently the spacing of the plate-edge markers. Measured
+        # from the compiled model rather than hardcoded, so it follows `rescale_factor`.
+        self._worm_length = self._measure_worm_length()
 
         # Normalizer for the base class's `rewards/normalized` metric. Brax's
         # EvalWrapper SUMS metrics over an episode, so that metric accumulates to
@@ -686,9 +839,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
         # Resolve (and validate) the planar start intervals once, here: they are static
         # config, so the fixed-vs-sampled branch is decided at trace time rather than
         # per step. Cached as plain floats so reset() never touches the ConfigDict.
-        # Starting on or just past the plate edge only warns: it is legal (the field is
-        # clamped there, and ``out_of_bounds`` needs every segment outside by default),
-        # just rarely what was meant.
+        # Starting on or just past the plate edge only warns: it is legal (the field
+        # extends past the plate and nothing terminates there), just rarely what was
+        # meant -- a start out in the falloff has a weaker gradient to work with.
         # Checked against the SMALLEST drawable plate: a start that is only on the plate
         # for the larger draws of a randomized extent is exactly the case worth
         # flagging.
@@ -759,10 +912,13 @@ class Thermotaxis(celegans_base.CelegansEnv):
             axis=-1,
         )
         xy = infos["start_xy"] + rotated
-        temps = jax.vmap(Gradient.evaluate)(
+        temps = jax.vmap(self._field_temp)(
             infos["shape_id"],
             infos["temp_field"],
-            jp.clip(xy, -infos["region"], infos["region"]),
+            infos["region"],
+            infos["ambient_temp"],
+            infos["outside_sigma"],
+            xy,
         )
         return np.asarray(jp.abs(temps - infos["setpoint"]))
 
@@ -864,6 +1020,38 @@ class Thermotaxis(celegans_base.CelegansEnv):
         instead, which is the extent this episode's field was actually fitted to.
         """
         return self._grad_interval("arena_lx")[1], self._grad_interval("arena_ly")[1]
+
+    def _field_extent(self, region: Optional[Sequence[float]] = None) -> tuple:
+        """Half-extents worth DRAWING: the plate plus the useful part of its falloff.
+
+        Rendering used to stop at the plate, which is where the world used to stop. Now
+        the field continues outside and so does the worm, so every view extends by
+        :data:`_RENDER_FALLOFF_SIGMAS` widths of the gaussian -- past that the field is
+        flat at ambient and there is nothing to see but the worm's own marker.
+
+        ``region`` is one episode's plate (from ``info["region"]``); omitted, this is the
+        static upper bound, for the things built once at construction.
+        """
+        lx, ly = self._region_extent() if region is None else (region[0], region[1])
+        margin = _RENDER_FALLOFF_SIGMAS * self._outside["outside_sigma"][1]
+        return float(lx) + margin, float(ly) + margin
+
+    def _measure_worm_length(self) -> float:
+        """Head-to-tail distance in the model's rest pose, in cm.
+
+        The worm is rigid at spawn, so one forward pass on the compiled model gives it.
+        Measured rather than hardcoded so it tracks ``rescale_factor`` and any change to
+        the body chain, and taken between :data:`consts.END_EFFECTORS` (head and tail
+        segments) rather than over a bounding box, which the arena plane would swamp.
+        """
+        data = mujoco.MjData(self.mj_model)
+        mujoco.mj_forward(self.mj_model, data)
+        head, tail = consts.END_EFFECTORS[0], consts.END_EFFECTORS[-1]
+        pos = [
+            data.xpos[self.mj_model.body(f"{name}{self.suffix}").id]
+            for name in (head, tail)
+        ]
+        return float(np.linalg.norm(pos[1] - pos[0]))
 
     def _min_region_extent(self) -> tuple:
         """SMALLEST thermal-region half-extents the config can draw.
@@ -990,26 +1178,104 @@ class Thermotaxis(celegans_base.CelegansEnv):
             jp.stack([p[: self.config.dim] for p in bodies.values()]), axis=0
         )
 
+    def _off_plate(self, data: mjx.Data, info: Mapping[str, Any]) -> jp.ndarray:
+        """Is the reward point outside *this episode's* plate?
+
+        The metric-side counterpart of the ``out_of_bounds`` termination, and
+        deliberately a looser test than it: this is the single reward point (the body
+        centroid, per ``reward_body``) against the bare ``info["region"]``, where the
+        termination takes a ``margin`` and by default fires only once EVERY segment is
+        outside. So a worm hanging half off the plate registers here and would not
+        terminate there -- which is the point, since the metric exists to measure
+        excursions that are no longer episode-ending. Scored at the reward point so it
+        answers "was the worm off the plate", the same place ``success/in_band`` answers
+        "was the worm on the isotherm".
+
+        Note leaving is not a failure: the field decays smoothly off the plate (see
+        ``outside_sigma``) so an excursion is recoverable, and with the termination off
+        it costs only the weaker gradient out there. These metrics are diagnostics for
+        how much of a run is spent in that weaker field, not a success criterion.
+        """
+        return jp.any(jp.abs(self._body_xy(data)) > info["region"])
+
     @staticmethod
     def _clamp_to_region(xy: jp.ndarray, info: Mapping[str, Any]) -> jp.ndarray:
-        """Clamp a planar position into *this episode's* thermal region."""
+        """Project a planar position onto *this episode's* thermal region.
+
+        Inside the region this is the identity; outside it is the nearest point of the
+        plate rectangle, which is what :meth:`_field_temp` evaluates the plate field at
+        and measures the falloff distance from.
+        """
         return jp.clip(xy, -info["region"], info["region"])
+
+    @staticmethod
+    def _field_temp(
+        shape_id: jp.ndarray,
+        params: jp.ndarray,
+        region: jp.ndarray,
+        ambient: jp.ndarray,
+        sigma: jp.ndarray,
+        xy: jp.ndarray,
+    ) -> jp.ndarray:
+        """The temperature field, plate plus falloff, at a continuous position ``xy``.
+
+        Split out from :meth:`_temperature_at` so ``_init_info`` -- which needs the field
+        before there is an ``info`` to read it from -- and the env share one definition
+        rather than two that can drift.
+
+        A shape (see :mod:`...gradients`) describes the *plate*: it is pinned to
+        ``[min_temp, max_temp]`` over the region and, left alone, an unbounded shape like
+        ``linear`` would keep ramping over the infinite arena plane. So off the plate the
+        plate's anomaly is faded out instead::
+
+            d      = distance from xy to the plate rectangle  (0 inside it)
+            T(xy)  = ambient + (T_plate(proj(xy)) - ambient) * exp(-d^2 / (2 sigma^2))
+
+        i.e. an isotropic gaussian decay toward ``ambient``, from the value on the
+        nearest plate edge. Three properties this buys, in order of why they matter:
+
+        - **A way home.** The gradient outside points back at the plate from every
+          direction (``ambient`` is below every plate temperature), so leaving is a
+          recoverable error rather than a lost episode. That is what let the
+          ``out_of_bounds`` termination go.
+        - **No preferred escape direction**, since the decay depends on ``xy`` only
+          through the distance ``d``. A bare linear extension instead ramps forever one
+          way and stays flat the other, rewarding one particular escape.
+        - **The plate still spans exactly ``[min_temp, max_temp]``**, because the value
+          being faded is the one on the plate edge. Fading the *unclamped* shape instead
+          would make the field C1 across the boundary (the plate's own slope would carry
+          through, the gaussian's being 0 at ``d = 0``) but would overshoot ``max_temp``
+          just past the hot edge and reintroduce the ramp's preferred direction. The
+          trade taken here is the other one: continuous but not smooth. The return
+          gradient is ``|T_edge - ambient| * (d / sigma^2) * exp(-d^2/2 sigma^2)`` --
+          zero exactly at the edge, peaking at ``d = sigma`` (9 C/cm off the hot edge on
+          the defaults, 3 off the cold one, against the plate's own 2.5), gone by
+          ``3 sigma``.
+
+        The region is this episode's ``info["region"]``, the extent the field was fitted
+        to, not the static upper bound: fading a randomized plate from its largest
+        drawable size would let a small, steep draw ramp past ``[min_temp, max_temp]`` in
+        the gap, breaking the invariant that a plate covers exactly its configured range.
+        """
+        proj = jp.clip(xy, -region, region)
+        edge_temp = Gradient.evaluate(shape_id, params, proj)
+        d2 = jp.sum(jp.square(xy - proj))
+        return ambient + (edge_temp - ambient) * jp.exp(-d2 / (2.0 * sigma**2))
 
     def _temperature_at(self, xy: jp.ndarray, info: Mapping[str, Any]) -> jp.ndarray:
         """Temperature at the worm's exact (continuous) planar position ``xy``.
 
-        The gradient covers only the thermal region, so ``xy`` is clamped to it before
-        evaluation: outside the region the field is flat at its boundary value (the
-        plate's edge temperature). Without this, an unbounded shape like ``linear``
-        would keep ramping over the infinite arena plane.
-
-        The clamp uses ``info["region"]``, the extent this episode's field was fitted
-        to, not the static bound -- clamping a randomized plate at its largest drawable
-        size would let a small, steep draw ramp past ``[min_temp, max_temp]`` in the
-        gap, breaking the invariant that a plate covers exactly its configured range.
+        This episode's field, plate and falloff both -- see :meth:`_field_temp` for the
+        definition and :func:`default_config`'s ``outside_sigma`` / ``ambient_drop`` for
+        the knobs.
         """
-        return Gradient.evaluate(
-            info["shape_id"], info["temp_field"], self._clamp_to_region(xy, info)
+        return self._field_temp(
+            info["shape_id"],
+            info["temp_field"],
+            info["region"],
+            info["ambient_temp"],
+            info["outside_sigma"],
+            xy,
         )
 
     def _temp_error(self, data: mjx.Data, info: Mapping[str, Any]) -> jp.ndarray:
@@ -1018,13 +1284,22 @@ class Thermotaxis(celegans_base.CelegansEnv):
         return jp.abs(temp - info["setpoint"])
 
     def _field_max_error(self, info: Mapping[str, Any]) -> jp.ndarray:
-        """Largest ``|T - setpoint|`` reachable on the plate, for this episode's field.
+        """Largest ``|T - setpoint|`` reachable anywhere, for this episode's field.
 
-        Evaluated at the region corners, which hold the extremes for every shape
-        implemented so far (a plane is extremal at a corner; a radial peak is coldest
-        at the farthest point). Because :meth:`_temperature_at` clamps to the region,
-        this bounds the error *everywhere in the world*, so the normalized potential
-        stays in [0, 1] without the clip ever binding -- no flat dead zone outside.
+        On the plate the extremes sit at the region corners for every shape implemented
+        so far (a plane is extremal at a corner; a radial peak is coldest at the farthest
+        point). Off it the field is a monotone fade from an edge value to ``ambient``
+        (:meth:`_field_temp`), so it adds exactly one candidate: the asymptote
+        ``|ambient - setpoint|``, which is where an escaped worm's error saturates. The
+        max of the two bounds the error over the *whole plane*, so the normalized
+        potential stays in [0, 1] without its clip ever binding.
+
+        With a positive ``ambient_drop`` the asymptote always wins -- the outside is by
+        construction colder than any plate temperature -- so enabling the ``progress``
+        reward now normalizes against the escape error rather than the plate's own
+        range, which is a real change in that term's per-degree slope (a factor
+        ``|ambient - setpoint| / max plate error``, ~2.3x on the defaults). Pin
+        ``progress.max_err`` if you want the old normalizer.
 
         Read at this episode's ``info["region"]``, so a randomized extent
         renormalizes the potential per episode rather than against the largest plate.
@@ -1039,7 +1314,10 @@ class Thermotaxis(celegans_base.CelegansEnv):
             ]
         )
         temps = jax.vmap(lambda p: self._temperature_at(p, info))(corners)
-        return jp.max(jp.abs(temps - info["setpoint"]))
+        return jp.maximum(
+            jp.max(jp.abs(temps - info["setpoint"])),
+            jp.abs(info["ambient_temp"] - info["setpoint"]),
+        )
 
     def _thermal_stress(self, data: mjx.Data, info: Mapping[str, Any]) -> jp.ndarray:
         """Dimensionless thermal stress at the body: 0 inside the tolerance band.
@@ -1093,13 +1371,15 @@ class Thermotaxis(celegans_base.CelegansEnv):
         -- and so the start stays independent of the plate *and* of the setpoint, which
         is what keeps where the worm spawns from correlating with where it has to get to.
         Later additions take their keys after the earlier ones (setpoint after start and
-        heading; the per-parameter plate keys split off ``grad_key``) so that adding an
-        axis leaves every existing stream bit-identical.
+        heading, the outside falloff after the setpoint; the per-parameter plate keys
+        split off ``grad_key``) so that adding an axis leaves every existing stream
+        bit-identical.
         """
         grad_key, stream_key = jax.random.split(rng)
         stream_key, noise_key = jax.random.split(stream_key)
         stream_key, start_key, rot_key = jax.random.split(stream_key, 3)
         stream_key, setpoint_key = jax.random.split(stream_key)
+        stream_key, outside_key = jax.random.split(stream_key)
 
         # The plate: one key per parameter (so a deterministic one does not shift the
         # others' draws) plus one for the shape choice, then straight into the factory
@@ -1113,6 +1393,19 @@ class Thermotaxis(celegans_base.CelegansEnv):
         params = Gradient.make_gradient(shape_id, **plate)
         region = jp.stack([plate["arena_lx"], plate["arena_ly"]]).astype(jp.float32)
 
+        # The falloff off the plate. `ambient_drop` is in plate spans, so the ambient
+        # temperature is derived from THIS episode's drawn range -- a randomized
+        # min/max_temp keeps the same relative outside contrast rather than drifting
+        # toward or past it.
+        outside_keys = jax.random.split(outside_key, len(_OUTSIDE_PARAMS))
+        outside = {
+            name: sample_interval(self._outside[name], key)
+            for name, key in zip(_OUTSIDE_PARAMS, outside_keys)
+        }
+        ambient = plate["min_temp"] - outside["ambient_drop"] * (
+            plate["max_temp"] - plate["min_temp"]
+        )
+
         setpoint = sample_interval(self._setpoint, setpoint_key)
         if self._min_start_err > 0.0:
             # Rejection-sample the spawn so the worm never starts inside (or within a
@@ -1124,8 +1417,13 @@ class Thermotaxis(celegans_base.CelegansEnv):
             )(cand_keys)
             errs = jp.abs(
                 jax.vmap(
-                    lambda p: Gradient.evaluate(
-                        shape_id, params, jp.clip(p, -region, region)
+                    lambda p: self._field_temp(
+                        shape_id,
+                        params,
+                        region,
+                        ambient,
+                        outside["outside_sigma"],
+                        p,
                     )
                 )(cands)
                 - setpoint
@@ -1144,10 +1442,16 @@ class Thermotaxis(celegans_base.CelegansEnv):
             "setpoint": setpoint,
             "temp_field": params,
             "shape_id": shape_id,
-            # This episode's plate half-extents (Lx, Ly): the clamp boundary, the
-            # potential's normalizer and the out-of-bounds test all read it, so they
-            # track a randomized extent instead of its static upper bound.
+            # This episode's plate half-extents (Lx, Ly): the field's falloff origin and
+            # the potential's normalizer both read it, so they track a randomized extent
+            # instead of its static upper bound.
             "region": region,
+            # The falloff off that plate: the gaussian width in cm, and the temperature
+            # it decays to (derived above from this episode's plate range). Stored per
+            # episode so `_temperature_at` -- and rendering, which reads `info` -- see
+            # exactly the field the worm sensed.
+            "outside_sigma": outside["outside_sigma"],
+            "ambient_temp": ambient.astype(jp.float32),
             "rng": stream_key,  # persistent obs-noise stream
             "noise_key": noise_key,  # refreshed each step
             # Ring buffer of past sensor readings, shared by the obs delay and the obs
@@ -1168,6 +1472,46 @@ class Thermotaxis(celegans_base.CelegansEnv):
             # now, not whether it ever got there, and a worm that reached the isotherm
             # and drifted off would log as a failure.
             "reached": jp.asarray(False),
+            # The RISING EDGE of `reached`: true on the single step the latch closes,
+            # false everywhere else (including every later step of a successful
+            # episode). That one-shot form is what makes a per-episode success FLAG
+            # possible under a wrapper that SUMS metrics over an episode -- see
+            # `_in_band_bonus`, where it is logged.
+            #
+            # The obvious alternative -- log `reached` only on the last step, gated on
+            # `done` -- does not work here, and not by a little: nothing in the default
+            # config terminates, so episodes end on the TIME LIMIT, which brax's
+            # EpisodeWrapper applies after `step` returns (it ORs its own truncation into
+            # `state.done` around the inner env). The `done` visible inside this env is
+            # therefore 0 on every step of a truncated episode, and a `done`-gated flag
+            # would report a 0% success rate no matter how well the worm tracked.
+            "just_reached": jp.asarray(False),
+            # The same pair for the LOOSER criterion: `entered` latches on the first step
+            # inside the band at all -- no hold -- and `just_entered` is its rising edge.
+            # That is the band the `in_band` reward is paid on, so the two flags bracket
+            # the run: `entered` says the worm found the isotherm, `reached` says it could
+            # stay on it. Expect `entered` to move first (and much earlier) in training,
+            # which is what makes it worth logging separately rather than inferring it
+            # from a nonzero in-band step count.
+            #
+            # Deliberately NOT seeded from the spawn the way `in_band_steps` is: the flags
+            # are accumulated over `step` only (the eval wrapper zeroes reset's metrics),
+            # so latching at reset would consume the rising edge before anything could
+            # record it and a worm that spawned in the band would log as never entering
+            # it. Left false, the first step re-detects the band and fires normally.
+            "entered": jp.asarray(False),
+            "just_entered": jp.asarray(False),
+            # The same three, for being OFF THE PLATE (see `_off_plate`): the
+            # instantaneous state, the "ever left this episode" latch and its rising
+            # edge. Kept in info rather than recomputed by each reader so the metric,
+            # the latch and any future cost all test the boundary once, at the same
+            # point, on the same step. `off_plate` is genuinely seeded at reset (unlike
+            # the latches, which must not consume their own edge there) because it is a
+            # state, not an event: a start out in the falloff should read as off-plate on
+            # frame 0.
+            "off_plate": jp.asarray(False),
+            "left_plate": jp.asarray(False),
+            "just_left_plate": jp.asarray(False),
             "prev_action": self.null_action(),
             "action": self.null_action(),
         }
@@ -1227,6 +1571,10 @@ class Thermotaxis(celegans_base.CelegansEnv):
         info["in_band_steps"] = jp.astype(
             info["prev_err"] < self._success_eps, jp.int32
         )
+        # Same idea for the boundary state: report the plate the worm actually spawned
+        # on. The `left_plate` latch is deliberately NOT seeded from it -- see
+        # `_init_info`.
+        info["off_plate"] = self._off_plate(data, info)
 
         metrics: Dict[str, Any] = {}
         obs = self._get_obs(data, info)
@@ -1288,8 +1636,32 @@ class Thermotaxis(celegans_base.CelegansEnv):
         info["in_band_steps"] = jp.where(in_band, info["in_band_steps"] + 1, 0).astype(
             jp.int32
         )
+        was_reached = info["reached"]
         info["reached"] = jp.logical_or(
-            info["reached"], info["in_band_steps"] >= self._success_hold
+            was_reached, info["in_band_steps"] >= self._success_hold
+        )
+        # Rising edge of the latch: true on exactly one step of a successful episode,
+        # never on an unsuccessful one. Summed over the episode it is the 0/1 success
+        # flag `success/reached_setpoint` logs.
+        info["just_reached"] = jp.logical_and(
+            info["reached"], jp.logical_not(was_reached)
+        )
+        # Same latch and edge for the no-hold criterion (`success/entered_band`). Reads
+        # the counter rather than the local `in_band` so both flags and the reward all
+        # test the band through `in_band_steps`, which `reset` also seeds.
+        was_entered = info["entered"]
+        info["entered"] = jp.logical_or(was_entered, info["in_band_steps"] > 0)
+        info["just_entered"] = jp.logical_and(
+            info["entered"], jp.logical_not(was_entered)
+        )
+        # And the boundary, latched the same way: `off_plate` is where the worm is now,
+        # `left_plate` whether it was ever out there, `just_left_plate` the one-shot edge
+        # the per-episode metric sums.
+        info["off_plate"] = self._off_plate(data, info)
+        was_left = info["left_plate"]
+        info["left_plate"] = jp.logical_or(was_left, info["off_plate"])
+        info["just_left_plate"] = jp.logical_and(
+            info["left_plate"], jp.logical_not(was_left)
         )
 
         obs = self._get_obs(data, info)
@@ -1513,17 +1885,46 @@ class Thermotaxis(celegans_base.CelegansEnv):
         Also the single place the ``success/*`` metrics are written, so they exist
         whether or not the ``reached_setpoint`` termination is enabled and whether or
         not this term's weight is zero (a zero weight still logs, it just pays nothing).
-        ``success/in_band`` is instantaneous occupancy -- summed by brax's EvalWrapper
-        it reads as steps spent on the isotherm -- and ``success/reached_setpoint`` is
-        the latched "ever held it for ``hold_steps``", the closest thing to the old
-        terminating success flag.
+
+        All four are written per step and then SUMMED over the episode by brax's
+        EvalWrapper, with the evaluator additionally dividing any name containing
+        ``per_step`` by the episode length before averaging over episodes. That
+        aggregation is what each metric is shaped for, so read them as:
+
+        - ``success/in_band`` -- instantaneous occupancy, summing to the NUMBER OF STEPS
+          spent inside the band this episode.
+        - ``success/in_band/per_step`` -- the same indicator, divided by the episode
+          length on the way out: the FRACTION OF TIME spent inside the band, in [0, 1].
+          Episodes are only equally weighted in the mean because of that division; the
+          unnormalized count above is dominated by the long ones.
+        - ``success/entered_band`` -- a ONE-SHOT flag, the rising edge of
+          ``info["entered"]``: fires once on an episode that was ever inside the band at
+          all, so its mean is the FRACTION OF EPISODES that found the isotherm. No hold
+          requirement, i.e. exactly the band this term pays on.
+        - ``success/reached_setpoint`` -- the same construction on the strict criterion
+          (``info["just_reached"]``, the rising edge of the ``hold_steps`` latch this
+          time), so its mean is the fraction of episodes that could STAY on the isotherm.
+          It is the one the optional ``reached_setpoint`` termination fires on.
+
+        The two flags bracket the run and are worth reading together: `entered` without
+        `reached` is a worm that crosses the isotherm and sails past it, which is a
+        tracking problem, not a navigation one.
+
+        Both are the rising edge rather than the latch itself for the same reason: a
+        summed latch reads as "steps since first success", an episode-length-weighted
+        quantity that only looks like a success rate. And an edge rather than a
+        ``done``-gated read because nothing here terminates -- see the note in
+        ``_init_info``.
         """
         del data
         in_band = info["in_band_steps"] > 0
         bonus = weight * jp.astype(in_band, jp.float32)
         metrics["rewards/in_band"] = metrics["rewards/in_band/per_step"] = bonus
-        metrics["success/in_band"] = jp.astype(in_band, float)
-        metrics["success/reached_setpoint"] = jp.astype(info["reached"], float)
+        metrics["success/in_band"] = metrics["success/in_band/per_step"] = jp.astype(
+            in_band, float
+        )
+        metrics["success/entered_band"] = jp.astype(info["just_entered"], float)
+        metrics["success/reached_setpoint"] = jp.astype(info["just_reached"], float)
         return bonus
 
     @_registry.reward("control")
@@ -1559,6 +1960,38 @@ class Thermotaxis(celegans_base.CelegansEnv):
         return cost
 
     # ------------------------------------------------------------- terminations
+    def _is_done(self, data: mjx.Data, info: Mapping[str, Any], metrics: dict) -> bool:
+        """Base terminations, plus the ``region/*`` metrics.
+
+        The base class logs one metric per ENABLED termination, which is the right rule
+        for terminations and the wrong one for these: leaving the plate is not an episode
+        ending here (``out_of_bounds`` is off by default -- see ``termination_criteria``),
+        so its metrics cannot ride on a termination flag or they would vanish exactly in
+        the configuration that needs them. Logged here rather than from a reward term
+        because no reward reads the boundary either, and this hook is the one place that
+        runs on every reset and step regardless of what the config enables.
+
+        The three mirror the ``success/*`` set, and aggregate the same way (summed over
+        the episode; ``per_step`` divided by its length):
+
+        - ``region/off_plate`` -- occupancy, summing to the NUMBER OF STEPS off the plate.
+        - ``region/off_plate/per_step`` -- the % OF TIME off the plate, in [0, 1].
+        - ``region/left_plate`` -- the ONE-SHOT flag (the rising edge of the latch), so
+          its mean is the % OF EPISODES that ever left the plate.
+
+        The pair reads like the success pair: ``left_plate`` near 1 with a small
+        ``off_plate/per_step`` is a worm that oversteps the edge and comes back, which
+        the off-plate gradient is built to allow; both near 1 is a worm that lives out
+        in the falloff, where the field is weak and the setpoint isotherm's off-plate
+        continuation is reachable -- worth knowing before reading a success rate.
+        """
+        done = super()._is_done(data, info, metrics)
+        metrics["region/off_plate"] = metrics["region/off_plate/per_step"] = jp.astype(
+            info["off_plate"], float
+        )
+        metrics["region/left_plate"] = jp.astype(info["just_left_plate"], float)
+        return done
+
     @_registry.termination("reached_setpoint")
     def _reached_setpoint(self, data, info) -> bool:
         """Success: the body held within ``epsilon`` of the setpoint for ``hold_steps``.
@@ -1594,8 +2027,15 @@ class Thermotaxis(celegans_base.CelegansEnv):
     def _out_of_bounds(self, data, info, margin, require_all_bodies=True) -> bool:
         """Left the thermal region: outside ``|x| > Lx + margin`` / ``|y| > Ly + margin``.
 
-        Replaces the old fall-off-the-floor check: the arena is an infinite plane, so
-        the region boundary is a task-level rectangle rather than a physical edge. With
+        OFF by default. The arena is an infinite plane, so this was never a physical
+        edge -- it was a cliff at an invisible task-level rectangle, and it fired on a
+        worm that had merely wandered, at a point where the (then flat-clamped) field
+        gave it nothing to navigate back with. The field now decays isotropically off the
+        plate instead (:meth:`_field_temp`), which turns leaving into a recoverable
+        navigation error, so there is no longer anything for this to protect against.
+
+        Still registered: add ``out_of_bounds`` back to ``termination_criteria`` to
+        re-enable it (and a matching ``termination_bonus`` entry for a penalty). With
         ``require_all_bodies`` the episode ends only once *every* segment is outside, so
         a worm hanging half off the plate keeps going and a head flick across the
         boundary costs nothing; otherwise the reward point alone is tested.
@@ -1634,24 +2074,43 @@ class Thermotaxis(celegans_base.CelegansEnv):
         static texture has to serve both the whole-plate overhead view and a tracking
         camera zoomed to ~2 mm: the coarse cells read at arena scale, the fine ones
         provide landmarks when zoomed in far enough that a coarse cell fills the frame.
+
+        The image spans :meth:`_field_extent` -- the plate *and* its falloff -- because
+        the worm can now go there and the field it senses out there is real. Both
+        ``resolution`` and ``cells`` are specified against the PLATE and scaled up with
+        that extent here, so a texel and a checker cell keep the size in *cm* they had
+        when the floor stopped at the plate. Growing the image without them is what makes
+        the checker coarsen and the worm look small against it under a zoomed camera.
         """
-        lx, ly = self._region_extent()
-        n = int(resolution)
+        plate_lx, plate_ly = self._region_extent()
+        lx, ly = self._field_extent()
+        scale = max(lx / plate_lx, ly / plate_ly)
+        cells = int(round(max(int(cells), 1) * scale))
+        n = int(round(int(resolution) * scale))
         xs = np.linspace(-lx, lx, n, endpoint=False) + lx / n
         ys = np.linspace(ly, -ly, n, endpoint=False) - ly / n
         gx, gy = np.meshgrid(xs, ys)  # (n, n): axis 1 -> +x, axis 0 -> -y
         # Sampled through _temperature_at, not Gradient.evaluate, so the texture shows
-        # the field the worm actually senses -- clamped flat outside this episode's
-        # region. That matters once the extent is randomized: the floor is baked at
-        # the largest drawable extent, and the band between this episode's plate edge
-        # and that is exactly where a raw evaluation would paint temperatures the worm
-        # can never sense (a linear field ramping on past min/max_temp).
+        # the field the worm actually senses -- this episode's plate plus its gaussian
+        # falloff. That matters once the extent is randomized: the floor is baked at the
+        # largest drawable extent, and the band between this episode's plate edge and
+        # that is exactly where a raw evaluation would paint temperatures the worm can
+        # never sense (a linear field ramping on past min/max_temp).
         temps = np.asarray(
             jax.vmap(lambda p: self._temperature_at(p, info))(
                 jp.asarray(np.stack([gx.ravel(), gy.ravel()], axis=-1))
             )
         )
-        temp_rgb = self._temperature_colors(temps, 1.0)[:, :3].reshape(n, n, 3)
+        # Colour-normalize over the PLATE only, so the halo's colder-than-cold tail does
+        # not compress the plate itself into the top of the ramp; the tail saturates at
+        # the cold end instead, which is what it means.
+        on_plate = (np.abs(gx.ravel()) <= plate_lx) & (np.abs(gy.ravel()) <= plate_ly)
+        temp_rgb = self._temperature_colors(
+            temps,
+            1.0,
+            vmin=float(temps[on_plate].min()),
+            vmax=float(temps[on_plate].max()),
+        )[:, :3].reshape(n, n, 3)
 
         idx = np.arange(n)
         cell = max(1, n // max(int(cells), 1))
@@ -1669,8 +2128,56 @@ class Thermotaxis(celegans_base.CelegansEnv):
             rgb = rgb * (1.0 + (checker / 3.0) * (2.0 * fine_parity - 1.0))[..., None]
         return (np.clip(rgb, 0.0, 1.0) * 255).astype(np.uint8)
 
+    def _add_boundary_sites(self, spec, region: np.ndarray) -> int:
+        """Dot the plate edge with marker sites, in worm-length units. Returns the count.
+
+        The edge is no longer a boundary in any mechanical sense -- nothing terminates
+        there and the field continues past it (:meth:`_field_temp`) -- but it is still
+        where the gradient stops being the plate's and starts being the falloff, so
+        watching the worm cross it is worth being able to do. A dotted line rather than a
+        solid one because the spacing is the readable quantity: at
+        :data:`_BOUNDARY_SITE_SPACING` worm lengths the dots merge into a line at arena
+        scale and separate into individual beads on a camera zoomed to the worm, where
+        they double as a distance scale.
+
+        Added to the render-only spec copy (so the environment's own model, its contacts
+        and its observations are untouched) in :data:`_BOUNDARY_SITE_GROUP` (so
+        :meth:`render` can toggle them independently of the worm marker), and placed at
+        ``region`` -- THIS episode's plate, not the static upper bound, so a randomized
+        extent draws the edge the worm actually has.
+        """
+        lx, ly = float(region[0]), float(region[1])
+        spacing = _BOUNDARY_SITE_SPACING * self._worm_length
+        n_x = max(int(round(2.0 * lx / spacing)), 1)
+        n_y = max(int(round(2.0 * ly / spacing)), 1)
+        # Thin both axes by the same factor if the perimeter would blow past the cap, so
+        # the dots stay evenly spaced (a per-axis cap would make x and y disagree).
+        total = 2 * (n_x + 1) + 2 * max(n_y - 1, 0)
+        if total > _MAX_BOUNDARY_SITES:
+            thin = int(np.ceil(total / _MAX_BOUNDARY_SITES))
+            n_x, n_y = max(n_x // thin, 1), max(n_y // thin, 1)
+
+        xs = np.linspace(-lx, lx, n_x + 1)
+        ys = np.linspace(-ly, ly, n_y + 1)[1:-1]  # corners already placed by xs
+        points = (
+            [(x, -ly) for x in xs]
+            + [(x, ly) for x in xs]
+            + [(-lx, y) for y in ys]
+            + [(lx, y) for y in ys]
+        )
+        radius = _BOUNDARY_SITE_RADIUS * spacing
+        for i, (x, y) in enumerate(points):
+            site = spec.worldbody.add_site()
+            site.name = f"plate_edge_{i}"
+            site.type = mujoco.mjtGeom.mjGEOM_SPHERE
+            site.size = [radius, 0.0, 0.0]
+            site.pos = [float(x), float(y), radius]  # resting on the floor
+            site.rgba = [1.0, 1.0, 1.0, 0.9]
+            site.group = _BOUNDARY_SITE_GROUP
+        return len(points)
+
     def _render_model(self, info, tex_resolution, **texture_kwargs) -> mujoco.MjModel:
-        """Compile a *render-only* model: floor shrunk to the plate, field baked in.
+        """Compile a *render-only* model: floor shrunk to the field, field baked in.
 
         Everything happens on a copy of the spec, so the environment's own spec,
         ``mj_model`` and ``mjx_model`` are untouched and rollouts are unaffected --
@@ -1685,15 +2192,21 @@ class Thermotaxis(celegans_base.CelegansEnv):
         before, and costs zero geoms per frame instead of ``grid_resolution ** 2``.
         """
         spec = self._spec.copy()
-        lx, ly = self._region_extent()
+        # Sized to the plate PLUS its falloff, and to the same extent the texture is
+        # sampled over -- the two must match or the field lands mis-scaled on the floor.
+        lx, ly = self._field_extent()
         floor = spec.geom("floor")
         floor.size = [lx, ly, float(floor.size[2])]
+        self._add_boundary_sites(spec, np.asarray(info["region"], dtype=float))
 
+        # Dimensions come from the image, not from `tex_resolution`: the texture is
+        # sized against the plate and scaled up to cover the falloff at the same
+        # texels-per-cm (see `_field_texture`), so only the image knows how big it is.
         image = self._field_texture(info, tex_resolution, **texture_kwargs)
         texture = spec.add_texture()
         texture.name = _FIELD_MATERIAL
         texture.type = mujoco.mjtTexture.mjTEXTURE_2D
-        texture.width = texture.height = int(tex_resolution)
+        texture.width = texture.height = int(image.shape[0])
         texture.nchannel = 3
         texture.data = image.reshape(-1).tobytes()
 
@@ -1710,20 +2223,38 @@ class Thermotaxis(celegans_base.CelegansEnv):
         material.shininess = 0.0
         material.reflectance = 0.0
         floor.material = _FIELD_MATERIAL
-        return spec.compile()
+
+        model = spec.compile()
+        # Pull the near clipping plane in. MuJoCo puts it at `stat.extent *
+        # vis.map.znear`, which on this arena-scale model is 0.4 mm -- and the zoomed
+        # worm cameras (`top`, `close_profile`) sit 0.4 mm above the animal, so the near
+        # plane lands *in* the scene: the floor under the camera and the near half of
+        # every marker get sliced away, leaving a dark band and crescent-shaped beads.
+        # Nothing here is thicker than a worm, so a near plane 100x closer costs no
+        # visible depth precision.
+        model.vis.map.znear = _RENDER_ZNEAR_FRACTION
+        return model
 
     @staticmethod
-    def _temperature_colors(temps: np.ndarray, alpha: float) -> np.ndarray:
+    def _temperature_colors(
+        temps: np.ndarray,
+        alpha: float,
+        vmin: Optional[float] = None,
+        vmax: Optional[float] = None,
+    ) -> np.ndarray:
         """Map temperatures to a saturated blue->red RGBA (in [0, 1]).
 
-        Normalized over the min/max of ``temps``. Uses a steep ramp centered at the
+        Normalized over the min/max of ``temps``, or over ``vmin`` / ``vmax`` when given
+        -- pass the plate's own range to keep the off-plate falloff from compressing it
+        (values outside saturate at the ends). Uses a steep ramp centered at the
         midpoint so the field reads as mostly blue (cold) on one side and red (warm)
         on the other with only a thin transition band -- no washed-out white middle.
         Dependency free (no matplotlib) so rendering never fails on a missing colormap.
         """
         t = np.asarray(temps, dtype=np.float64)
-        tmin, tmax = float(t.min()), float(t.max())
-        tn = (t - tmin) / (tmax - tmin + 1e-8)
+        tmin = float(t.min()) if vmin is None else float(vmin)
+        tmax = float(t.max()) if vmax is None else float(vmax)
+        tn = np.clip((t - tmin) / (tmax - tmin + 1e-8), 0.0, 1.0)
         cold = np.array([40.0, 90.0, 215.0])  # saturated blue
         warm = np.array([215.0, 45.0, 55.0])  # saturated red
         # steep ramp: pure blue below ~0.44, pure red above ~0.56, thin blend between.
@@ -1814,6 +2345,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         tex_resolution: int = 1024,
         fine_subdiv: int = 4,
         show_markers: bool = True,
+        show_boundary: bool = True,
         fps: Optional[float] = None,
         vid_path: Optional[str] = None,
     ) -> List[np.ndarray]:
@@ -1829,10 +2361,13 @@ class Thermotaxis(celegans_base.CelegansEnv):
         captioned with the episode step, per-step reward, cumulative reward,
         ``current_temp / setpoint``, and any terminations that have fired.
 
-        Rendering uses a private copy of the spec with the floor shrunk to the plate;
-        the environment's own model is untouched, so this cannot affect a rollout.
-        Beyond the plate nothing is drawn, which makes the out-of-bounds boundary
-        visible.
+        Rendering uses a private copy of the spec with the floor shrunk to the field;
+        the environment's own model is untouched, so this cannot affect a rollout. The
+        floor covers the plate and the falloff around it (:meth:`_field_extent`), so a
+        worm that leaves the plate is still drawn over the field it is sensing; beyond
+        that the field is flat at ambient and nothing is drawn. White beads spaced half a
+        worm length apart mark the plate edge itself (:meth:`_add_boundary_sites`), which
+        is otherwise invisible now that nothing happens there.
 
         Args:
             trajectory: Sequence of single-environment states (one per control step),
@@ -1849,19 +2384,28 @@ class Thermotaxis(celegans_base.CelegansEnv):
             annotate: Overlay the text stats described above.
             overlay_gradient: Paint the thermal field onto the floor. When False the
                 environment's own model is used as-is (full-size checkered arena).
-            grid_resolution: Coarse checker cells per axis. 48 over a ±2 cm plate is a
-                ~0.8 mm cell, i.e. about one worm length -- readable in the overhead
-                view. This no longer costs anything per frame.
+            grid_resolution: Coarse checker cells across the PLATE. 48 over a ±2 cm plate
+                is a ~0.8 mm cell, i.e. about one worm length -- readable in the overhead
+                view. The texture also covers the falloff around the plate and adds cells
+                for it at the same cell size, so this fixes the cell size in cm whatever
+                the field extent. This no longer costs anything per frame.
             overlay_alpha: How far the temperature colour is blended over the arena's
                 own checker greys (0 = plain floor, 1 = pure temperature colour).
             grid_checker: Brightness contrast of the checker, as a fraction of the cell
                 colour (0 disables).
-            tex_resolution: Texels per axis in the baked texture. 1024 over ±2 cm is
-                ~0.04 mm/texel, sharp even on a camera zoomed to the worm.
+            tex_resolution: Texels across the PLATE. 1024 over ±2 cm is ~0.04 mm/texel,
+                sharp even on a camera zoomed to the worm; like ``grid_resolution`` the
+                image grows past this to cover the falloff at that same density, so the
+                texture is larger than this number when the field extends past the plate.
             fine_subdiv: Sub-checker subdivisions inside each coarse cell, drawn at a
                 third of the contrast (0 or 1 disables). This is what gives a tracking
                 camera visible landmarks once a coarse cell fills the frame.
             show_markers: Draw the worm and setpoint position markers.
+            show_boundary: Draw the plate-edge beads. Separate from ``show_markers``
+                because the two want opposite answers on a zoomed view: the worm marker
+                covers the body there, while the edge is exactly what you want to watch
+                the body cross. Needs ``overlay_gradient`` (the beads live on the same
+                render-only model as the field).
             fps: Video frame rate (defaults to ``1 / ctrl_dt``).
             vid_path: If given, also write the frames to this path.
 
@@ -1876,8 +2420,8 @@ class Thermotaxis(celegans_base.CelegansEnv):
         setpoint = float(np.asarray(info0["setpoint"]))
         setpoint_loc = self._episode_target_xy(info0)
 
-        # Frame the thermal region, not the (much larger) arena plane.
-        arena_lx, arena_ly = self._region_extent()
+        # Frame the field -- plate plus falloff -- not the (much larger) arena plane.
+        arena_lx, arena_ly = self._field_extent()
 
         if overlay_gradient:
             mj_model = self._render_model(
@@ -1906,13 +2450,16 @@ class Thermotaxis(celegans_base.CelegansEnv):
         resolved_cams = [self._resolve_camera(c, arena_lx, arena_ly) for c in cam_specs]
 
         def field_temp(xy: np.ndarray) -> float:
-            """Sensed temperature (region-clamped, as the env reads it)."""
+            """Sensed temperature (plate plus falloff, as the env reads it)."""
             return float(self._temperature_at(jp.asarray(xy), info0))
 
         term_names = list(self.config.termination_criteria.keys())
         frames: List[np.ndarray] = []
         cumulative = 0.0
         extent = min(arena_lx, arena_ly)
+        # This episode's plate, for the overhead boundary outline (the beads on the model
+        # already sit at it).
+        plate_lx, plate_ly = (float(v) for v in np.asarray(info0["region"]))
         for i, state in enumerate(trajectory):
             mj_data.qpos = np.asarray(state.data.qpos)
             mujoco.mj_forward(mj_model, mj_data)
@@ -1930,7 +2477,17 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 else:
                     view_opt = mujoco.MjvOption()
                     show_site = show_markers and is_overhead
-                    view_opt.sitegroup[:] = [0, 0, 0, 1 if show_site else 0, 0, 0]
+                    # Group 4 (the plate-edge beads) is on for BOTH views: the crossing
+                    # is what it is there to show, and on the zoomed view it is the only
+                    # cue that the worm has left the plate.
+                    view_opt.sitegroup[:] = [
+                        0,
+                        0,
+                        0,
+                        1 if show_site else 0,
+                        1 if show_boundary else 0,
+                        0,
+                    ]
                 renderer.update_scene(mj_data, camera=cam, scene_option=view_opt)
                 scene = renderer.scene
 
@@ -1945,6 +2502,31 @@ class Thermotaxis(celegans_base.CelegansEnv):
                         np.array([0.1, 0.9, 0.2, 0.55], dtype=np.float32),
                     )
                     scene.ngeom += 1
+
+                # Plate edge on the overhead view: four thin bars rather than the beads,
+                # which are sized to the worm and so land sub-pixel at arena scale. Same
+                # boundary, same colour, drawn per frame at a thickness that scales with
+                # the framed extent so it stays a hairline at any plate size.
+                if show_boundary and is_overhead:
+                    thick = 0.01 * extent
+                    bars = (
+                        ((plate_lx + thick, thick, thick), (0.0, -plate_ly)),
+                        ((plate_lx + thick, thick, thick), (0.0, plate_ly)),
+                        ((thick, plate_ly + thick, thick), (-plate_lx, 0.0)),
+                        ((thick, plate_ly + thick, thick), (plate_lx, 0.0)),
+                    )
+                    for size, (bx, by) in bars:
+                        if scene.ngeom >= scene.maxgeom:
+                            break
+                        mujoco.mjv_initGeom(
+                            scene.geoms[scene.ngeom],
+                            mujoco.mjtGeom.mjGEOM_BOX,
+                            np.array(size),
+                            np.array([bx, by, thick]),
+                            np.eye(3).flatten(),
+                            np.array([1.0, 1.0, 1.0, 0.85], dtype=np.float32),
+                        )
+                        scene.ngeom += 1
 
                 views.append(np.ascontiguousarray(renderer.render()))
 
@@ -2092,11 +2674,12 @@ class Thermotaxis(celegans_base.CelegansEnv):
         info0 = trajectory[0].info
         setpoint = float(np.asarray(info0["setpoint"]))
         setpoint_loc = self._episode_target_xy(info0)
-        # Frame this EPISODE's plate, not the largest drawable one: with a randomized
-        # a randomized extent the two differ, and the whole point of this view is to show where
-        # the worm went relative to the boundary it was actually given.
+        # Frame this EPISODE's plate (plus its falloff), not the largest drawable one:
+        # with a randomized extent the two differ, and the whole point of this view is to
+        # show where the worm went relative to the plate it was actually given.
         region = np.asarray(info0["region"], dtype=np.float32)
-        arena_lx, arena_ly = float(region[0]), float(region[1])
+        plate_lx, plate_ly = float(region[0]), float(region[1])
+        arena_lx, arena_ly = self._field_extent(region)
 
         # Smooth temperature field for imshow / contour (evaluated at the exact
         # continuous grid of sample points -- this is display only).
@@ -2110,7 +2693,11 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 jp.asarray(np.stack([cgx.ravel(), cgy.ravel()], axis=-1))
             )
         ).reshape(n, n)
-        fvmin, fvmax = float(field.min()), float(field.max())
+        # Colour-scale on the plate's own range, so the falloff's cold tail saturates at
+        # the blue end instead of squeezing the plate into the top of the colorbar. The
+        # setpoint contour is still drawn over the full field, halo included.
+        on_plate = (np.abs(cgx) <= plate_lx) & (np.abs(cgy) <= plate_ly)
+        fvmin, fvmax = float(field[on_plate].min()), float(field[on_plate].max())
 
         cmap = LinearSegmentedColormap.from_list(
             "thermo",
@@ -2153,6 +2740,20 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 colors="lime",
                 linewidths=1.2,
                 linestyles="--",
+            )
+            # The plate edge: no longer a boundary (nothing terminates there), but the
+            # line where the gradient stops being the plate's and starts being the
+            # gaussian falloff, so it is worth seeing the worm cross it.
+            ax.add_patch(
+                plt.Rectangle(
+                    (-plate_lx, -plate_ly),
+                    2 * plate_lx,
+                    2 * plate_ly,
+                    fill=False,
+                    edgecolor="white",
+                    linewidth=0.8,
+                    alpha=0.6,
+                )
             )
             ax.plot(
                 setpoint_loc[0],
