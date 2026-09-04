@@ -81,7 +81,11 @@
       <joint axis="0 0 1" name="free_body_rot" pos="0 0 0" type="hinge"/> -->
       <geom name="geom1" pos="-0.00148 0 0.00027" size="0.00084887" class="muscle"/>
       <geom name="collision1" class="collision"  size="0.000849719 0.000849719" pos="-0.00148148 0 0.00027027" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+      <site name="touchsite1_l" type="capsule" size="0.00089220495 0.000849719" pos="-0.00148148 0.0004248595 0.00027027" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+      <site name="touchsite1_r" type="capsule" size="0.00089220495 0.000849719" pos="-0.00148148 -0.0004248595 0.00027027" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
       <site name="sidesite1_central" pos="0 0 0"/>
+      <site name="touchsite1_core" type="capsule" size="0.000424859 0.000849719" pos="-0.00148148 0 0.00027027" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
+      <site name="touchsite_head" type="sphere" size="0.000764747" pos="0.000217958 0 0.00027027" group="3" rgba="0.9 0.9 0.1 0.4"/>
       <site name="site_anterior_dbwml1" pos="-0.00209506 0.0011664 0.000198955"/>
       <site name="site_anterior_dbwmr1" pos="-0.00195141 0.0011664 0.000786285"/>
       <site name="site_anterior_vbwml1" pos="-0.00209506 -0.0011664 0.000198955"/>
@@ -91,7 +95,10 @@
         <joint class="end_hinges" name="motor1_rot" pos="-0.000305106 0 4.70372e-05"/>
         <geom name="geom2" pos="-0.000305106 0 4.70372e-05" size="0.00160339" class="muscle"/>
         <geom name="collision2" class="collision"  size="0.00160499 0.00160499" pos="-0.000305411 0 4.70842e-05" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+        <site name="touchsite2_l" type="capsule" size="0.0016852395 0.00160499" pos="-0.000305411 0.000802495 4.70842e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+        <site name="touchsite2_r" type="capsule" size="0.0016852395 0.00160499" pos="-0.000305411 -0.000802495 4.70842e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
         <site name="sidesite2_central" pos="-0.000305106 0 4.70372e-05"/>
+        <site name="touchsite2_core" type="capsule" size="0.000802495 0.00160499" pos="-0.000305411 0 4.70842e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
         <site name="sidesite2_dorsal" pos="-0.000305106 0.00160308 4.70372e-05"/>
         <site name="sidesite2_ventral" pos="-0.000305106 -0.00160308 4.70372e-05"/>
         <site name="site_posterior_dbwml1" pos="-0.00244339 0.00197811 -0.000142383"/>
@@ -107,7 +114,10 @@
           <joint class="body_hinges" name="motor2_rot" pos="-0.000279681 0 3.05106e-05"/>
           <geom name="geom3" pos="-0.000279681 0 3.05106e-05" size="0.00224275" class="muscle"/>
           <geom name="collision3" class="collision"  size="0.00224499 0.00224499" pos="-0.000279961 0 3.05411e-05" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+          <site name="touchsite3_l" type="capsule" size="0.0023572395 0.00224499" pos="-0.000279961 0.001122495 3.05411e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+          <site name="touchsite3_r" type="capsule" size="0.0023572395 0.00224499" pos="-0.000279961 -0.001122495 3.05411e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
           <site name="sidesite3_central" pos="-0.000279681 0 3.05106e-05"/>
+          <site name="touchsite3_core" type="capsule" size="0.0011225 0.00224499" pos="-0.000279961 0 3.05411e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
           <site name="sidesite3_dorsal" pos="-0.000279681 0.00224253 3.05106e-05"/>
           <site name="sidesite3_ventral" pos="-0.000279681 -0.00224253 3.05106e-05"/>
           <site name="site_posterior_dbwml2" pos="-0.00242051 0.00249933 -0.000395367"/>
@@ -123,7 +133,10 @@
             <joint class="body_hinges" name="rot4" pos="-0.000254255 0 2.03404e-05"/>
             <geom name="geom4" pos="-0.000254255 0 2.03404e-05" size="0.00269545" class="muscle"/>
             <geom name="collision4" class="collision" size="0.00269815 0.00269815" pos="-0.000254509 0 2.03607e-05" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+            <site name="touchsite4_l" type="capsule" size="0.0028330575 0.00269815" pos="-0.000254509 0.001349075 2.03607e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+            <site name="touchsite4_r" type="capsule" size="0.0028330575 0.00269815" pos="-0.000254509 -0.001349075 2.03607e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
             <site name="sidesite4_central" pos="-0.000254255 0 2.03404e-05"/>
+            <site name="touchsite4_core" type="capsule" size="0.00134907 0.00269815" pos="-0.000254509 0 2.03607e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
             <site name="sidesite4_dorsal" pos="-0.000254255 0.00269511 2.03404e-05"/>
             <site name="sidesite4_ventral" pos="-0.000254255 -0.00269511 2.03404e-05"/>
             <site name="site_posterior_dbwml3" pos="-0.00239 0.00289088 -0.000549192"/>
@@ -139,7 +152,10 @@
               <joint class="body_hinges" name="rot5" pos="-0.000223745 0 1.52553e-05"/>
               <geom name="geom5" pos="-0.000223745 0 1.52553e-05" size="0.00304588" class="muscle"/>
               <geom name="collision5" class="collision"  size="0.00304893 0.00304893" pos="-0.000223969 0 1.52706e-05" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+              <site name="touchsite5_l" type="capsule" size="0.0032013765 0.00304893" pos="-0.000223969 0.001524465 1.52706e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+              <site name="touchsite5_r" type="capsule" size="0.0032013765 0.00304893" pos="-0.000223969 -0.001524465 1.52706e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
               <site name="sidesite5_central" pos="-0.000223745 0 1.52553e-05"/>
+              <site name="touchsite5_core" type="capsule" size="0.00152447 0.00304893" pos="-0.000223969 0 1.52706e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
               <site name="sidesite5_dorsal" pos="-0.000223745 0.00304598 1.52553e-05"/>
               <site name="sidesite5_ventral" pos="-0.000223745 -0.00304598 1.52553e-05"/>
               <site name="site_posterior_dbwml4" pos="-0.00235949 0.00320108 -0.000672505"/>
@@ -155,7 +171,10 @@
                 <joint class="body_hinges" name="rot6" pos="-0.000203404 0 1.01702e-05"/>
                 <geom name="geom6" pos="-0.000203404 0 1.01702e-05" size="0.00332653" class="muscle"/>
                 <geom name="collision6" class="collision"  size="0.00332986 0.00332986" pos="-0.000203607 0 1.01804e-05" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                <site name="touchsite6_l" type="capsule" size="0.003496353 0.00332986" pos="-0.000203607 0.00166493 1.01804e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                <site name="touchsite6_r" type="capsule" size="0.003496353 0.00332986" pos="-0.000203607 -0.00166493 1.01804e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                 <site name="sidesite6_central" pos="-0.000203404 0 1.01702e-05"/>
+                <site name="touchsite6_core" type="capsule" size="0.00166493 0.00332986" pos="-0.000203607 0 1.01804e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                 <site name="sidesite6_dorsal" pos="-0.000203404 0.00332566 1.01702e-05"/>
                 <site name="sidesite6_ventral" pos="-0.000203404 -0.00332566 1.01702e-05"/>
                 <site name="site_posterior_dbwml5" pos="-0.00231881 0.00345025 -0.000767851"/>
@@ -171,7 +190,10 @@
                   <joint class="body_hinges" name="rot7" pos="-0.000162723 0 7.62766e-06"/>
                   <geom name="geom7" pos="-0.000162723 0 7.62766e-06" size="0.00355397" class="muscle"/>
                   <geom name="collision7" class="collision"  size="0.00355752 0.00355752" pos="-0.000162886 0 7.63529e-06" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                  <site name="touchsite7_l" type="capsule" size="0.003735396 0.00355752" pos="-0.000162886 0.00177876 7.63529e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                  <site name="touchsite7_r" type="capsule" size="0.003735396 0.00355752" pos="-0.000162886 -0.00177876 7.63529e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                   <site name="sidesite7_central" pos="-0.000162723 0 7.62766e-06"/>
+                  <site name="touchsite7_core" type="capsule" size="0.00177876 0.00355752" pos="-0.000162886 0 7.63529e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                   <site name="sidesite7_dorsal" pos="-0.000162723 0.00355449 7.62766e-06"/>
                   <site name="sidesite7_ventral" pos="-0.000162723 -0.00355449 7.62766e-06"/>
                   <site name="site_posterior_dbwml6" pos="-0.00229847 0.00365365 -0.00084667"/>
@@ -187,7 +209,10 @@
                     <joint class="body_hinges" name="rot8" pos="-0.000142383 0 5.08511e-06"/>
                     <geom name="geom8" pos="-0.000142383 0 5.08511e-06" size="0.00373791" class="muscle"/>
                     <geom name="collision8" class="collision"  size="0.00374165 0.00374165" pos="-0.000142525 0 5.0902e-06" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                    <site name="touchsite8_l" type="capsule" size="0.0039287325 0.00374165" pos="-0.000142525 0.001870825 5.0902e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                    <site name="touchsite8_r" type="capsule" size="0.0039287325 0.00374165" pos="-0.000142525 -0.001870825 5.0902e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                     <site name="sidesite8_central" pos="-0.000142383 0 5.08511e-06"/>
+                    <site name="touchsite8_core" type="capsule" size="0.00187083 0.00374165" pos="-0.000142525 0 5.0902e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                     <site name="sidesite8_dorsal" pos="-0.000142383 0.00373755 5.08511e-06"/>
                     <site name="sidesite8_ventral" pos="-0.000142383 -0.00373755 5.08511e-06"/>
                     <site name="site_posterior_dbwml7" pos="-0.00225779 0.00381892 -0.000910234"/>
@@ -203,7 +228,10 @@
                       <joint class="body_hinges" name="rot9" pos="-0.000122043 0 5.08511e-06"/>
                       <geom name="geom9" pos="-0.000122043 0 5.08511e-06" size="0.00388455" class="muscle"/>
                       <geom name="collision9" class="collision"  size="0.00388843 0.00388843" pos="-0.000122165 0 5.0902e-06" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                      <site name="touchsite9_l" type="capsule" size="0.0040828515 0.00388843" pos="-0.000122165 0.001944215 5.0902e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                      <site name="touchsite9_r" type="capsule" size="0.0040828515 0.00388843" pos="-0.000122165 -0.001944215 5.0902e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                       <site name="sidesite9_central" pos="-0.000122043 0 5.08511e-06"/>
+                      <site name="touchsite9_core" type="capsule" size="0.00194422 0.00388843" pos="-0.000122165 0 5.0902e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                       <site name="sidesite9_dorsal" pos="-0.000122043 0.00388502 5.08511e-06"/>
                       <site name="sidesite9_ventral" pos="-0.000122043 -0.00388502 5.08511e-06"/>
                       <site name="site_posterior_dbwml8" pos="-0.00221711 0.00394604 -0.000958543"/>
@@ -219,7 +247,10 @@
                         <joint class="body_hinges" name="rot10" pos="-8.13617e-05 0 2.54255e-06"/>
                         <geom name="geom10" pos="-8.13617e-05 0 2.54255e-06" size="0.003998" class="muscle"/>
                         <geom name="collision10" class="collision"  size="0.004002 0.004002" pos="-8.14431e-05 0 2.54509e-06" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                        <site name="touchsite10_l" type="capsule" size="0.0042021 0.004002" pos="-8.14431e-05 0.002001 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                        <site name="touchsite10_r" type="capsule" size="0.0042021 0.004002" pos="-8.14431e-05 -0.002001 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                         <site name="sidesite10_central" pos="-8.13617e-05 0 2.54255e-06"/>
+                        <site name="touchsite10_core" type="capsule" size="0.002001 0.004002" pos="-8.14431e-05 0 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                         <site name="sidesite10_dorsal" pos="-8.13617e-05 0.00399689 2.54255e-06"/>
                         <site name="sidesite10_ventral" pos="-8.13617e-05 -0.00399689 2.54255e-06"/>
                         <site name="site_posterior_dbwml9" pos="-0.00219677 0.0040452 -0.00100177"/>
@@ -235,7 +266,10 @@
                           <joint class="body_hinges" name="rot11" pos="-6.10213e-05 0 2.54255e-06"/>
                           <geom name="geom11" pos="-6.10213e-05 0 2.54255e-06" size="0.00408101" class="muscle"/>
                           <geom name="collision11" class="collision"  size="0.00408509 0.00408509" pos="-6.10823e-05 0 2.54509e-06" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                          <site name="touchsite11_l" type="capsule" size="0.0042893445 0.00408509" pos="-6.10823e-05 0.002042545 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                          <site name="touchsite11_r" type="capsule" size="0.0042893445 0.00408509" pos="-6.10823e-05 -0.002042545 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                           <site name="sidesite11_central" pos="-6.10213e-05 0 2.54255e-06"/>
+                          <site name="touchsite11_core" type="capsule" size="0.00204255 0.00408509" pos="-6.10823e-05 0 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                           <site name="sidesite11_dorsal" pos="-6.10213e-05 0.0040808 2.54255e-06"/>
                           <site name="sidesite11_ventral" pos="-6.10213e-05 -0.0040808 2.54255e-06"/>
                           <site name="site_posterior_dbwml10" pos="-0.00217643 0.00411131 -0.00103482"/>
@@ -251,7 +285,10 @@
                             <joint class="body_hinges" name="rot12" pos="-4.06809e-05 0 0"/>
                             <geom name="geom12" pos="-4.06809e-05 0 0" size="0.00413542" class="muscle"/>
                             <geom name="collision12" class="collision"  size="0.00413956 0.00413956" pos="-4.07216e-05 0 0" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                            <site name="touchsite12_l" type="capsule" size="0.004346538 0.00413956" pos="-4.07216e-05 0.00206978 0" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                            <site name="touchsite12_r" type="capsule" size="0.004346538 0.00413956" pos="-4.07216e-05 -0.00206978 0" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                             <site name="sidesite12_central" pos="-4.06809e-05 0 0"/>
+                            <site name="touchsite12_core" type="capsule" size="0.00206978 0.00413956" pos="-4.07216e-05 0 0" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                             <site name="sidesite12_dorsal" pos="-4.06809e-05 0.00413419 0"/>
                             <site name="sidesite12_ventral" pos="-4.06809e-05 -0.00413419 0"/>
                             <site name="site_posterior_dbwml11" pos="-0.00215609 0.00415199 -0.00106024"/>
@@ -267,7 +304,10 @@
                               <joint class="body_hinges" name="rot13" pos="0 0 0"/>
                               <geom name="geom13" pos="0 0 0" size="0.00416236" class="muscle"/>
                               <geom name="collision13" class="collision"  size="0.00416652 0.00416652" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                              <site name="touchsite13_l" type="capsule" size="0.004374846 0.00416652" pos="0 0.00208326 0" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                              <site name="touchsite13_r" type="capsule" size="0.004374846 0.00416652" pos="0 -0.00208326 0" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                               <site name="sidesite13_central" pos="0 0 0"/>
+                              <site name="touchsite13_core" type="capsule" size="0.00208326 0.00416652" pos="0 0 0" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                               <site name="sidesite13_dorsal" pos="0 0.00416216 0"/>
                               <site name="sidesite13_ventral" pos="0 -0.00416216 0"/>
                               <site name="site_posterior_dbwml12" pos="-0.00207472 0.0041647 -0.00107804"/>
@@ -283,7 +323,10 @@
                                 <joint class="body_hinges" name="rot14" pos="4.06809e-05 0 0"/>
                                 <geom name="geom14" pos="4.06809e-05 0 0" size="0.00416236" class="muscle"/>
                                 <geom name="collision14" class="collision"  size="0.00416652 0.00416652" pos="4.07216e-05 0 0" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                                <site name="touchsite14_l" type="capsule" size="0.004374846 0.00416652" pos="4.07216e-05 0.00208326 0" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                                <site name="touchsite14_r" type="capsule" size="0.004374846 0.00416652" pos="4.07216e-05 -0.00208326 0" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                                 <site name="sidesite14_central" pos="4.06809e-05 0 0"/>
+                                <site name="touchsite14_core" type="capsule" size="0.00208326 0.00416652" pos="4.07216e-05 0 0" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                                 <site name="sidesite14_dorsal" pos="4.06809e-05 0.00416216 0"/>
                                 <site name="sidesite14_ventral" pos="4.06809e-05 -0.00416216 0"/>
                                 <site name="site_posterior_dbwml13" pos="-0.00203404 0.00415199 -0.00108821"/>
@@ -299,7 +342,10 @@
                                   <joint class="body_hinges" name="rot15" pos="4.06809e-05 0 2.54255e-06"/>
                                   <geom name="geom15" pos="4.06809e-05 0 2.54255e-06" size="0.00413542" class="muscle"/>
                                   <geom name="collision15" class="collision"  size="0.00413956 0.00413956" pos="4.07216e-05 0 2.54509e-06" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                                  <site name="touchsite15_l" type="capsule" size="0.004346538 0.00413956" pos="4.07216e-05 0.00206978 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                                  <site name="touchsite15_r" type="capsule" size="0.004346538 0.00413956" pos="4.07216e-05 -0.00206978 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                                   <site name="sidesite15_central" pos="4.06809e-05 0 2.54255e-06"/>
+                                  <site name="touchsite15_core" type="capsule" size="0.00206978 0.00413956" pos="4.07216e-05 0 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                                   <site name="sidesite15_dorsal" pos="4.06809e-05 0.00413419 2.54255e-06"/>
                                   <site name="sidesite15_ventral" pos="4.06809e-05 -0.00413419 2.54255e-06"/>
                                   <site name="site_posterior_dbwml14" pos="-0.00203404 0.00411131 -0.00109076"/>
@@ -315,7 +361,10 @@
                                     <joint class="body_hinges" name="rot16" pos="8.13617e-05 0 0"/>
                                     <geom name="geom16" pos="8.13617e-05 0 0" size="0.00408101" class="muscle"/>
                                     <geom name="collision16" class="collision"  size="0.00408509 0.00408509" pos="8.14431e-05 0 0" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                                    <site name="touchsite16_l" type="capsule" size="0.0042893445 0.00408509" pos="8.14431e-05 0.002042545 0" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                                    <site name="touchsite16_r" type="capsule" size="0.0042893445 0.00408509" pos="8.14431e-05 -0.002042545 0" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                                     <site name="sidesite16_central" pos="8.13617e-05 0 0"/>
+                                    <site name="touchsite16_core" type="capsule" size="0.00204255 0.00408509" pos="8.14431e-05 0 0" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                                     <site name="sidesite16_dorsal" pos="8.13617e-05 0.0040808 0"/>
                                     <site name="sidesite16_ventral" pos="8.13617e-05 -0.0040808 0"/>
                                     <site name="site_posterior_dbwml15" pos="-0.00199336 0.0040452 -0.00108567"/>
@@ -331,7 +380,10 @@
                                       <joint class="body_hinges" name="rot17" pos="0.000122043 0 2.54255e-06"/>
                                       <geom name="geom17" pos="0.000122043 0 2.54255e-06" size="0.003998" class="muscle"/>
                                       <geom name="collision17" class="collision"  size="0.004002 0.004002" pos="0.000122165 0 2.54509e-06" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                                      <site name="touchsite17_l" type="capsule" size="0.0042021 0.004002" pos="0.000122165 0.002001 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                                      <site name="touchsite17_r" type="capsule" size="0.0042021 0.004002" pos="0.000122165 -0.002001 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                                       <site name="sidesite17_central" pos="0.000122043 0 2.54255e-06"/>
+                                      <site name="touchsite17_core" type="capsule" size="0.002001 0.004002" pos="0.000122165 0 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                                       <site name="sidesite17_dorsal" pos="0.000122043 0.00399689 2.54255e-06"/>
                                       <site name="sidesite17_ventral" pos="0.000122043 -0.00399689 2.54255e-06"/>
                                       <site name="site_posterior_dbwml16" pos="-0.00195268 0.00394604 -0.0010755"/>
@@ -347,7 +399,10 @@
                                         <joint class="body_hinges" name="rot18" pos="0.000122043 0 2.54255e-06"/>
                                         <geom name="geom18" pos="0.000122043 0 2.54255e-06" size="0.00388455" class="muscle"/>
                                         <geom name="collision18" class="collision"  size="0.00388843 0.00388843" pos="0.000122165 0 2.54509e-06" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                                        <site name="touchsite18_l" type="capsule" size="0.0040828515 0.00388843" pos="0.000122165 0.001944215 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                                        <site name="touchsite18_r" type="capsule" size="0.0040828515 0.00388843" pos="0.000122165 -0.001944215 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                                         <site name="sidesite18_central" pos="0.000122043 0 2.54255e-06"/>
+                                        <site name="touchsite18_core" type="capsule" size="0.00194422 0.00388843" pos="0.000122165 0 2.54509e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                                         <site name="sidesite18_dorsal" pos="0.000122043 0.00388502 2.54255e-06"/>
                                         <site name="sidesite18_ventral" pos="0.000122043 -0.00388502 2.54255e-06"/>
                                         <site name="site_posterior_dbwml17" pos="-0.001912 0.00381892 -0.0010577"/>
@@ -363,7 +418,10 @@
                                           <joint class="body_hinges" name="rot19" pos="0.000162723 0 7.62766e-06"/>
                                           <geom name="geom19" pos="0.000162723 0 7.62766e-06" size="0.00373791" class="muscle"/>
                                           <geom name="collision19" class="collision"  size="0.00374165 0.00374165" pos="0.000162886 0 7.63529e-06" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                                          <site name="touchsite19_l" type="capsule" size="0.0039287325 0.00374165" pos="0.000162886 0.001870825 7.63529e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                                          <site name="touchsite19_r" type="capsule" size="0.0039287325 0.00374165" pos="0.000162886 -0.001870825 7.63529e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                                           <site name="sidesite19_central" pos="0.000162723 0 7.62766e-06"/>
+                                          <site name="touchsite19_core" type="capsule" size="0.00187083 0.00374165" pos="0.000162886 0 7.63529e-06" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                                           <site name="sidesite19_dorsal" pos="0.000162723 0.00373755 7.62766e-06"/>
                                           <site name="sidesite19_ventral" pos="0.000162723 -0.00373755 7.62766e-06"/>
                                           <site name="site_posterior_dbwml18" pos="-0.00187132 0.00365365 -0.00102973"/>
@@ -379,7 +437,10 @@
                                             <joint class="body_hinges" name="rot20" pos="0.000203404 0 1.01702e-05"/>
                                             <geom name="geom20" pos="0.000203404 0 1.01702e-05" size="0.00355397" class="muscle"/>
                                             <geom name="collision20" class="collision"  size="0.00355752 0.00355752" pos="0.000203607 0 1.01804e-05" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                                            <site name="touchsite20_l" type="capsule" size="0.003735396 0.00355752" pos="0.000203607 0.00177876 1.01804e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                                            <site name="touchsite20_r" type="capsule" size="0.003735396 0.00355752" pos="0.000203607 -0.00177876 1.01804e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                                             <site name="sidesite20_central" pos="0.000203404 0 1.01702e-05"/>
+                                            <site name="touchsite20_core" type="capsule" size="0.00177876 0.00355752" pos="0.000203607 0 1.01804e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                                             <site name="sidesite20_dorsal" pos="0.000203404 0.00355449 1.01702e-05"/>
                                             <site name="sidesite20_ventral" pos="0.000203404 -0.00355449 1.01702e-05"/>
                                             <site name="site_posterior_dbwml19" pos="-0.00183064 0.00345025 -0.000994139"/>
@@ -395,7 +456,10 @@
                                               <joint class="body_hinges" name="rot21" pos="0.000203404 0 1.27128e-05"/>
                                               <geom name="geom21" pos="0.000203404 0 1.27128e-05" size="0.00332653" class="muscle"/>
                                               <geom name="collision21" class="collision"  size="0.00332986 0.00332986" pos="0.000203607 0 1.27255e-05" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                                              <site name="touchsite21_l" type="capsule" size="0.003496353 0.00332986" pos="0.000203607 0.00166493 1.27255e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                                              <site name="touchsite21_r" type="capsule" size="0.003496353 0.00332986" pos="0.000203607 -0.00166493 1.27255e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                                               <site name="sidesite21_central" pos="0.000203404 0 1.27128e-05"/>
+                                              <site name="touchsite21_core" type="capsule" size="0.00166493 0.00332986" pos="0.000203607 0 1.27255e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                                               <site name="sidesite21_dorsal" pos="0.000203404 0.00332566 1.27128e-05"/>
                                               <site name="sidesite21_ventral" pos="0.000203404 -0.00332566 1.27128e-05"/>
                                               <site name="site_posterior_dbwml20" pos="-0.00178996 0.00320108 -0.000953458"/>
@@ -411,7 +475,10 @@
                                                 <joint class="body_hinges" name="rot22" pos="0.000244085 0 1.77979e-05"/>
                                                 <geom name="geom22" pos="0.000244085 0 1.77979e-05" size="0.00304588" class="muscle"/>
                                                 <geom name="collision22" class="collision"  size="0.00304893 0.00304893" pos="0.000244329 0 1.78157e-05" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                                                <site name="touchsite22_l" type="capsule" size="0.0032013765 0.00304893" pos="0.000244329 0.001524465 1.78157e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                                                <site name="touchsite22_r" type="capsule" size="0.0032013765 0.00304893" pos="0.000244329 -0.001524465 1.78157e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                                                 <site name="sidesite22_central" pos="0.000244085 0 1.77979e-05"/>
+                                                <site name="touchsite22_core" type="capsule" size="0.00152447 0.00304893" pos="0.000244329 0 1.78157e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                                                 <site name="sidesite22_dorsal" pos="0.000244085 0.00304598 1.77979e-05"/>
                                                 <site name="sidesite22_ventral" pos="0.000244085 -0.00304598 1.77979e-05"/>
                                                 <site name="site_posterior_dbwml21" pos="-0.00178996 0.00289088 -0.000898793"/>
@@ -427,7 +494,10 @@
                                                   <joint class="body_hinges" name="rot23" pos="0.000325447 0 2.79681e-05"/>
                                                   <geom name="geom23" pos="0.000325447 0 2.79681e-05" size="0.00269545" class="muscle"/>
                                                   <geom name="collision23" class="collision"  size="0.00269815 0.00269815" pos="0.000325772 0 2.79961e-05" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                                                  <site name="touchsite23_l" type="capsule" size="0.0028330575 0.00269815" pos="0.000325772 0.001349075 2.79961e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                                                  <site name="touchsite23_r" type="capsule" size="0.0028330575 0.00269815" pos="0.000325772 -0.001349075 2.79961e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                                                   <site name="sidesite23_central" pos="0.000325447 0 2.79681e-05"/>
+                                                  <site name="touchsite23_core" type="capsule" size="0.00134907 0.00269815" pos="0.000325772 0 2.79961e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                                                   <site name="sidesite23_dorsal" pos="0.000325447 0.00269511 2.79681e-05"/>
                                                   <site name="sidesite23_ventral" pos="0.000325447 -0.00269511 2.79681e-05"/>
                                                   <site name="site_posterior_dbwml22" pos="-0.0017086 0.00249933 -0.000837771"/>
@@ -443,7 +513,10 @@
                                                     <joint class="body_hinges" name="rot24" pos="0.000325447 0 4.32234e-05"/>
                                                     <geom name="geom24" pos="0.000325447 0 4.32234e-05" size="0.00224275" class="muscle"/>
                                                     <geom name="collision24" class="collision"  size="0.00224499 0.00224499" pos="0.000325772 0 4.32666e-05" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                                                    <site name="touchsite24_l" type="capsule" size="0.0023572395 0.00224499" pos="0.000325772 0.001122495 4.32666e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                                                    <site name="touchsite24_r" type="capsule" size="0.0023572395 0.00224499" pos="0.000325772 -0.001122495 4.32666e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                                                     <site name="sidesite24_central" pos="0.000325447 0 4.32234e-05"/>
+                                                    <site name="touchsite24_core" type="capsule" size="0.0011225 0.00224499" pos="0.000325772 0 4.32666e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
                                                     <site name="sidesite24_dorsal" pos="0.000325447 0.00224253 4.32234e-05"/>
                                                     <site name="sidesite24_ventral" pos="0.000325447 -0.00224253 4.32234e-05"/>
                                                     <site name="site_posterior_dbwml23" pos="-0.0017086 0.00197811 -0.000778021"/>
@@ -458,7 +531,11 @@
                                                       <joint class="end_hinges" name="rot25" pos="0.000325447 0 7.37341e-05"/>
                                                       <geom name="geom25" pos="0.000325447 0 7.37341e-05" size="0.00160339" class="muscle"/>
                                                       <geom name="collision25" class="collision"  size="0.00160499 0.00160499" pos="0.000325772 0 7.38078e-05" material="geom" quat="0.7073883 0 -0.7068252 0"/>
+                                                      <site name="touchsite25_l" type="capsule" size="0.0016852395 0.00160499" pos="0.000325772 0.000802495 7.38078e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.2 0.9 0.3 0.35"/>
+                                                      <site name="touchsite25_r" type="capsule" size="0.0016852395 0.00160499" pos="0.000325772 -0.000802495 7.38078e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.5 0.1 0.35"/>
                                                       <site name="sidesite25_central" pos="0.000325447 0 7.37341e-05"/>
+                                                      <site name="touchsite25_core" type="capsule" size="0.000802495 0.00160499" pos="0.000325772 0 7.38078e-05" quat="0.7073883 0 -0.7068252 0" group="3" rgba="0.9 0.1 0.9 0.4"/>
+                                                      <site name="touchsite_tail" type="sphere" size="0.00144449" pos="-0.00288421 0 7.38078e-05" group="3" rgba="0.9 0.9 0.1 0.4"/>
                                                       <site name="sidesite25_dorsal" pos="0.000325447 0.00160308 7.37341e-05"/>
                                                       <site name="sidesite25_ventral" pos="0.000325447 -0.00160308 7.37341e-05"/>
                                                       <site name="site_posterior_dbwml24" pos="-0.00162723 0.0011664 -0.000714458"/>
@@ -1097,5 +1174,97 @@
     <subtreecom body="torso1_body"/>
     <framepos objtype="xbody" objname="torso1_body"/>
     <subtreelinvel name="subtreelinvel" body="torso1_body"/>
+    <!-- Lateralized body touch, left (+y) and right (-y) of each segment axis: one
+         capsule per side, offset 0.5r with radius 1.05r. That window takes the floor
+         contact point (at -0.9r) while missing the opposite flank (1.5r away), so every
+         sensor carries a tonic substrate load and rises when its own side meets
+         something. Measured: baseline median 1.6e-4 rising to 3.3e-4 on the touching
+         side, the same-side rise ~2.3x the opposite side's -- a head-on hit, or a bend
+         putting both flanks on the wall, lifts both. See consts.py. -->
+    <touch name="touch1_l" site="touchsite1_l"/>
+    <touch name="touch2_l" site="touchsite2_l"/>
+    <touch name="touch3_l" site="touchsite3_l"/>
+    <touch name="touch4_l" site="touchsite4_l"/>
+    <touch name="touch5_l" site="touchsite5_l"/>
+    <touch name="touch6_l" site="touchsite6_l"/>
+    <touch name="touch7_l" site="touchsite7_l"/>
+    <touch name="touch8_l" site="touchsite8_l"/>
+    <touch name="touch9_l" site="touchsite9_l"/>
+    <touch name="touch10_l" site="touchsite10_l"/>
+    <touch name="touch11_l" site="touchsite11_l"/>
+    <touch name="touch12_l" site="touchsite12_l"/>
+    <touch name="touch13_l" site="touchsite13_l"/>
+    <touch name="touch14_l" site="touchsite14_l"/>
+    <touch name="touch15_l" site="touchsite15_l"/>
+    <touch name="touch16_l" site="touchsite16_l"/>
+    <touch name="touch17_l" site="touchsite17_l"/>
+    <touch name="touch18_l" site="touchsite18_l"/>
+    <touch name="touch19_l" site="touchsite19_l"/>
+    <touch name="touch20_l" site="touchsite20_l"/>
+    <touch name="touch21_l" site="touchsite21_l"/>
+    <touch name="touch22_l" site="touchsite22_l"/>
+    <touch name="touch23_l" site="touchsite23_l"/>
+    <touch name="touch24_l" site="touchsite24_l"/>
+    <touch name="touch25_l" site="touchsite25_l"/>
+    <touch name="touch1_r" site="touchsite1_r"/>
+    <touch name="touch2_r" site="touchsite2_r"/>
+    <touch name="touch3_r" site="touchsite3_r"/>
+    <touch name="touch4_r" site="touchsite4_r"/>
+    <touch name="touch5_r" site="touchsite5_r"/>
+    <touch name="touch6_r" site="touchsite6_r"/>
+    <touch name="touch7_r" site="touchsite7_r"/>
+    <touch name="touch8_r" site="touchsite8_r"/>
+    <touch name="touch9_r" site="touchsite9_r"/>
+    <touch name="touch10_r" site="touchsite10_r"/>
+    <touch name="touch11_r" site="touchsite11_r"/>
+    <touch name="touch12_r" site="touchsite12_r"/>
+    <touch name="touch13_r" site="touchsite13_r"/>
+    <touch name="touch14_r" site="touchsite14_r"/>
+    <touch name="touch15_r" site="touchsite15_r"/>
+    <touch name="touch16_r" site="touchsite16_r"/>
+    <touch name="touch17_r" site="touchsite17_r"/>
+    <touch name="touch18_r" site="touchsite18_r"/>
+    <touch name="touch19_r" site="touchsite19_r"/>
+    <touch name="touch20_r" site="touchsite20_r"/>
+    <touch name="touch21_r" site="touchsite21_r"/>
+    <touch name="touch22_r" site="touchsite22_r"/>
+    <touch name="touch23_r" site="touchsite23_r"/>
+    <touch name="touch24_r" site="touchsite24_r"/>
+    <touch name="touch25_r" site="touchsite25_r"/>
+    <!-- Obstacle contact, one per segment: a thin site hugging the body
+         AXIS. Contact points separate by radial distance, not direction --
+         floor contacts land near the capsule surface (~0.83r), obstacle
+         contacts near the axis (~0.12r) -- so a 0.5r coaxial site sees walls
+         and not the ground. Measured against ground-truth contact detection:
+         88% recall, 90% precision, +0.68 correlation with contact force, and
+         ~1000x contrast between touching a wall and running free. -->
+    <touch name="touch1_core" site="touchsite1_core"/>
+    <touch name="touch2_core" site="touchsite2_core"/>
+    <touch name="touch3_core" site="touchsite3_core"/>
+    <touch name="touch4_core" site="touchsite4_core"/>
+    <touch name="touch5_core" site="touchsite5_core"/>
+    <touch name="touch6_core" site="touchsite6_core"/>
+    <touch name="touch7_core" site="touchsite7_core"/>
+    <touch name="touch8_core" site="touchsite8_core"/>
+    <touch name="touch9_core" site="touchsite9_core"/>
+    <touch name="touch10_core" site="touchsite10_core"/>
+    <touch name="touch11_core" site="touchsite11_core"/>
+    <touch name="touch12_core" site="touchsite12_core"/>
+    <touch name="touch13_core" site="touchsite13_core"/>
+    <touch name="touch14_core" site="touchsite14_core"/>
+    <touch name="touch15_core" site="touchsite15_core"/>
+    <touch name="touch16_core" site="touchsite16_core"/>
+    <touch name="touch17_core" site="touchsite17_core"/>
+    <touch name="touch18_core" site="touchsite18_core"/>
+    <touch name="touch19_core" site="touchsite19_core"/>
+    <touch name="touch20_core" site="touchsite20_core"/>
+    <touch name="touch21_core" site="touchsite21_core"/>
+    <touch name="touch22_core" site="touchsite22_core"/>
+    <touch name="touch23_core" site="touchsite23_core"/>
+    <touch name="touch24_core" site="touchsite24_core"/>
+    <touch name="touch25_core" site="touchsite25_core"/>
+    <!-- Body-tip spheres: only ~3% of wall contacts land here. -->
+    <touch name="touch_head" site="touchsite_head"/>
+    <touch name="touch_tail" site="touchsite_tail"/>
   </sensor>
 </mujoco>

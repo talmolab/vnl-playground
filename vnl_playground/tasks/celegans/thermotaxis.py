@@ -42,6 +42,13 @@ tasks; the worm cannot fall off. With nothing terminating on the plate edge eith
 the "region" is now a purely *thermal* construct -- the rectangle the gradient is
 pinned to ``[min_temp, max_temp]`` over -- rather than a boundary.
 
+Optionally the plate edge is a real boundary: ``walls.enabled`` fences it with four
+boxes the worm collides with, feels through its touch sensors, and can be charged for
+by the ``wall_collision`` / ``wall_impact`` costs. Off by default -- it is a different
+problem, since the field outside the plate and the "leaving is recoverable" premise
+above both become unreachable. The touch sensors are always observed; they are part of
+the body, not the arena.
+
 The plate and the worm are configured separately, and the goal falls out of the two.
 The plate parameters describe its *physics* only -- temperature range, extent,
 shape and (for radial shapes) heat-source location -- while ``setpoint`` is a property
@@ -122,6 +129,10 @@ _BOUNDARY_SITE_SPACING = 0.5
 _BOUNDARY_SITE_RADIUS = 0.15
 _BOUNDARY_SITE_GROUP = 4
 _MAX_BOUNDARY_SITES = 1200
+
+# Site group of the overhead worm marker. Not the walker's touch-sensor group (3), or
+# showing the marker would drag a translucent capsule onto every segment with it.
+_WORM_SITE_GROUP = 5
 
 # The env config keys that describe the plate, in the order `reset` draws them. Each is
 # a low/high interval and each is passed to `Gradient.make_gradient` by this same name,
@@ -289,6 +300,26 @@ def default_config() -> config_dict.ConfigDict:
         # plate with the episode's own plate edge somewhere inside it.
         arena_lx={"low": 2.0, "high": 2.0},
         arena_ly={"low": 2.0, "high": 2.0},
+        # -------------------------------------------------------------- the WALLS
+        # Optional physical fence at the plate edge (`CelegansEnv.add_border_walls`).
+        # OFF by default: it puts the off-plate falloff out of reach and kills the
+        # `region/*` metrics. Static geometry, so a randomized extent is fenced at its
+        # largest draw (the constructor warns). Sizes in cm; the worm is ~0.1 long with
+        # a ~0.004 body radius.
+        walls=dict(
+            enabled=False,
+            # No continuous collision detection, so a wall is transparent above
+            # thickness / sim_dt = 4 cm/s. The worm tops out near 0.07.
+            thickness=0.04,
+            height=0.02,  # above the floor, ~5 body radii
+            depth=0.01,  # below it: the worm rests ~0.003 cm under the floor plane
+            margin=0.0,  # slack outside the plate before the inner face
+            # MuJoCo's defaults, not the task's agar-soft floor contact (d0 = 0), which
+            # a worm driven at 1 cm/s pushed straight through. Friction stays the task's.
+            solimp={"d0": 0.9, "dwidth": 0.95, "width": 0.001, "midpoint": 0.5,
+                    "power": 2},
+            solref={"timeconst": 0.02, "dampratio": 1.0},
+        ),
         # ------------------------------------------------- the field OUTSIDE the plate
         # The plate does not end the world and does not end an episode. Off the plate
         # the temperature is
@@ -555,6 +586,16 @@ def default_config() -> config_dict.ConfigDict:
                     "nan": 0.0,
                 }
             },
+            # Two independent terms, both read from mjx's contact table rather than
+            # the touch sensors (the policy's own noisy channel):
+            #   wall_collision: -w * touching, blind to force, discourages leaning
+            #   wall_impact:    -w * touching * F^2 / (F^2 + force_scale^2)
+            # F is the contact normal force in body weights. The Hill squash is
+            # quadratic near zero, so a graze is nearly free where a sigmoid would price
+            # it in proportion to a real hit, and it bounds the per-step cost at w.
+            "wall_collision": {"weight": 0.0},
+            # force_scale: the force scoring 0.5, the measured median hit
+            "wall_impact": {"weight": 0.0, "force_scale": 0.05},
             # Per-step time cost -> reach the setpoint ASAP. Off for now (tune later):
             # the loiter exploit is closed by the reached_setpoint bonus above, not by
             # this term. A nonzero weight here just subtracts a constant from every
@@ -727,10 +768,17 @@ class Thermotaxis(celegans_base.CelegansEnv):
 
         self._spec.worldbody.add_light(pos=[0, 0, 10], dir=[0, 0, -1])
 
+        # After add_worm, so wall contacts can be paired with the walker's geoms, and
+        # before compile, so the walls are part of the real model.
+        self._wall_names: List[str] = self._add_plate_walls(
+            friction, solreffriction, contact_geom
+        )
+
         # NOTE: the floor geom is deliberately left exactly as the shared arena defines
         # it. The thermal region is a task-level construct (where the gradient is pinned
         # to its temperature range), not a physical edge, so contact geometry, resting
-        # height and every proprioceptive input match the other C. elegans tasks.
+        # height and every proprioceptive input match the other C. elegans tasks --
+        # unless `walls.enabled` puts a real fence at the plate edge, above.
         #
         # Sized against the FIELD extent, not the plate: that is what the overhead camera
         # frames, so a marker scaled to the plate would shrink on screen by exactly the
@@ -746,9 +794,23 @@ class Thermotaxis(celegans_base.CelegansEnv):
         worm_site.type = mujoco.mjtGeom.mjGEOM_SPHERE
         worm_site.size = [0.05 * min(lx, ly), 0.0, 0.0]
         worm_site.rgba = [0.1, 0.1, 0.1, 1.0]
-        worm_site.group = 3
+        worm_site.group = _WORM_SITE_GROUP
 
         self.compile()
+
+        # Static model data for `_wall_contact_state`, which runs under trace.
+        self._wall_geom_ids = np.array(
+            [self.mj_model.geom(name).id for name in self._wall_names], dtype=np.int32
+        )
+        # Normalizes the contact force into body weights; measured off the model so it
+        # follows `rescale_factor` and gravity.
+        self._worm_weight = float(
+            sum(
+                self.mj_model.body_mass[self.mj_model.body(f"{name}{self.suffix}").id]
+                for name in self.body_names
+            )
+            * abs(float(self.mj_model.opt.gravity[2]))
+        )
 
         # Head-to-tail distance in the rest pose, the natural unit for anything sized
         # against the animal -- currently the spacing of the plate-edge markers. Measured
@@ -872,6 +934,113 @@ class Thermotaxis(celegans_base.CelegansEnv):
         # config asked for it. Last, because it draws episodes and so needs every
         # interval above already resolved.
         self._resolve_exp_scale()
+
+    # ----------------------------------------------------------------- the walls
+    def _add_plate_walls(
+        self,
+        friction: Sequence[float],
+        solreffriction: Sequence[float],
+        contact_geom: mujoco.mjtGeom,
+    ) -> List[str]:
+        """Fences the plate with walls if ``config.walls.enabled``.
+
+        Placed at the largest drawable plate, since the walls are compiled once, and
+        sunk ``walls.depth`` below the floor so the worm -- which rests under the floor
+        plane on this soft contact model -- cannot slip beneath them.
+
+        Args:
+            friction: Contact friction, passed through from the constructor.
+            solreffriction: Friction solver reference, likewise.
+            contact_geom: Walker geom type to pair with the walls.
+
+        Returns:
+            Names of the wall geoms, empty if walls are disabled.
+        """
+        if not bool(self._config.walls.enabled):
+            return []
+        lx, ly = self._region_extent()
+        min_lx, min_ly = self._min_region_extent()
+        if (min_lx, min_ly) != (lx, ly):
+            warnings.warn(
+                "walls.enabled with a randomized plate extent (arena_lx="
+                f"{list(self._grad_interval('arena_lx'))}, arena_ly="
+                f"{list(self._grad_interval('arena_ly'))}): the walls are static "
+                f"geometry and are placed at the LARGEST draw ({lx}, {ly}), so smaller "
+                "plates are not fenced at their own edge."
+            )
+        floor_z = float(self._spec.geom("floor").pos[2])
+        depth = float(self._config.walls.depth)
+        # ConfigDict sorts dicts by key, so spell out MuJoCo's order.
+        wall_solimp = [
+            self._config.walls.solimp[key]
+            for key in ("d0", "dwidth", "width", "midpoint", "power")
+        ]
+        wall_solref = [
+            self._config.walls.solref[key] for key in ("timeconst", "dampratio")
+        ]
+        walls = self.add_border_walls(
+            lx=lx,
+            ly=ly,
+            thickness=float(self._config.walls.thickness),
+            height=float(self._config.walls.height) + depth,
+            base_z=floor_z - depth,
+            margin=float(self._config.walls.margin),
+            friction=friction,
+            solimp=wall_solimp,
+            solref=wall_solref,
+            solreffriction=solreffriction,
+            contact_geom=contact_geom,
+        )
+        print(
+            f"Fenced the plate with {len(walls)} walls at "
+            f"|x| = {lx + float(self._config.walls.margin)}, "
+            f"|y| = {ly + float(self._config.walls.margin)} cm "
+            f"(thickness {self._config.walls.thickness}, "
+            f"height {self._config.walls.height} above the floor)."
+        )
+        return walls
+
+    @property
+    def has_walls(self) -> bool:
+        """Whether the plate is physically fenced (see ``config.walls``)."""
+        return bool(self._wall_names)
+
+    def _wall_extent(self) -> tuple:
+        """Half-extents of the fenced area (the walls' inner faces), in cm.
+
+        Static, unlike ``info["region"]``: the walls cannot follow a randomized extent.
+        """
+        lx, ly = self._region_extent()
+        margin = float(self._config.walls.margin)
+        return lx + margin, ly + margin
+
+    @staticmethod
+    def _mjx_impl(data: mjx.Data):
+        """MJX's solver arrays; ``data._impl`` where this version has it."""
+        return getattr(data, "_impl", data)
+
+    def _wall_contact_state(self, data: mjx.Data) -> tuple:
+        """Active worm/wall contacts now, as ``(n_contacts, normal_force)``.
+
+        MJX leaves unused contact rows at a non-negative distance, so ``dist < 0`` means
+        both penetrating and real. The force sums the contacts' normal components
+        (``efc_force`` at each ``efc_address``) in body weights: measured p10 0.011,
+        median 0.046, p90 0.120. Both are 0 on an unfenced plate.
+        """
+        if not self.has_walls:
+            return jp.zeros((), dtype=jp.int32), jp.zeros(())
+        impl = self._mjx_impl(data)
+        contact = impl.contact
+        is_wall = jp.any(
+            jp.isin(contact.geom, jp.asarray(self._wall_geom_ids)), axis=-1
+        )
+        active = jp.logical_and(contact.dist < 0.0, is_wall)
+        # An inactive row's efc_address is not a valid index, so clamp before gathering
+        # and let `active` (not the gather) decide what counts.
+        adr = jp.clip(contact.efc_address, 0, impl.efc_force.shape[0] - 1)
+        normal = jp.where(active, impl.efc_force[adr], 0.0)
+        force = jp.sum(normal) / self._worm_weight
+        return jp.sum(active).astype(jp.int32), force
 
     # ------------------------------------------------------- exp_scale autotuning
     def _spawn_centroid_offset(self) -> jp.ndarray:
@@ -1512,6 +1681,18 @@ class Thermotaxis(celegans_base.CelegansEnv):
             "off_plate": jp.asarray(False),
             "left_plate": jp.asarray(False),
             "just_left_plate": jp.asarray(False),
+            # Wall contact, on the same state / latch / edge pattern as the boundary
+            # above (all zero when unfenced): the contact state and its force in body
+            # weights, how many contact points, whether contact STARTED this step (so a
+            # sum counts distinct collisions, not steps spent leaning), and the episode
+            # latch with its rising edge. `touching_wall` is seeded from the spawn in
+            # `reset`; the latches are not, for the reason `entered` gives above.
+            "touching_wall": jp.asarray(False),
+            "wall_force": jp.asarray(0.0, dtype=jp.float32),
+            "wall_contacts": jp.asarray(0, dtype=jp.int32),
+            "wall_onset": jp.asarray(False),
+            "ever_hit_wall": jp.asarray(False),
+            "just_hit_wall": jp.asarray(False),
             "prev_action": self.null_action(),
             "action": self.null_action(),
         }
@@ -1575,6 +1756,10 @@ class Thermotaxis(celegans_base.CelegansEnv):
         # on. The `left_plate` latch is deliberately NOT seeded from it -- see
         # `_init_info`.
         info["off_plate"] = self._off_plate(data, info)
+        # Wall contact, already resolved by `_set_root`'s forward.
+        contacts, force = self._wall_contact_state(data)
+        info["wall_contacts"], info["wall_force"] = contacts, force
+        info["touching_wall"] = contacts > 0
 
         metrics: Dict[str, Any] = {}
         obs = self._get_obs(data, info)
@@ -1663,6 +1848,20 @@ class Thermotaxis(celegans_base.CelegansEnv):
         info["just_left_plate"] = jp.logical_and(
             info["left_plate"], jp.logical_not(was_left)
         )
+        # Wall contact. `wall_onset` fires when contact BEGINS (against the previous
+        # step, not a latch), so it counts collisions rather than steps in contact.
+        contacts, force = self._wall_contact_state(data)
+        info["wall_contacts"], info["wall_force"] = contacts, force
+        was_touching = info["touching_wall"]
+        info["touching_wall"] = contacts > 0
+        info["wall_onset"] = jp.logical_and(
+            info["touching_wall"], jp.logical_not(was_touching)
+        )
+        was_hit = info["ever_hit_wall"]
+        info["ever_hit_wall"] = jp.logical_or(was_hit, info["touching_wall"])
+        info["just_hit_wall"] = jp.logical_and(
+            info["ever_hit_wall"], jp.logical_not(was_hit)
+        )
 
         obs = self._get_obs(data, info)
         done = self._is_done(data, info, state.metrics)
@@ -1685,13 +1884,24 @@ class Thermotaxis(celegans_base.CelegansEnv):
     ) -> collections.OrderedDict:
         """Observation: exteroceptive temperature + interoceptive dose, plus proprioception.
 
-        ``task_obs`` is ``[prev_action, kinematic_sensors, origin, T_t - setpoint, ...,
-        T_{t-obs_history} - setpoint, dose / dose_scale]``. The leading block is the same
-        self-state prefix the other walker tasks concatenate (see e.g.
-        :mod:`vnl_playground.tasks.rodent.bowl_escape`), minus touch sensors, which this
-        walker does not have yet; the thermosensory block follows it, newest temperature
-        first and dose last, so a given index inside that block keeps its meaning when
-        ``obs_history`` changes.
+        ``task_obs`` is ``[prev_action, kinematic_sensors, touch_sensors, T_t - setpoint,
+        ..., T_{t-obs_history} - setpoint, dose / dose_scale]``. The leading block is the
+        same self-state prefix the other walker tasks concatenate (see e.g.
+        :mod:`vnl_playground.tasks.rodent.bowl_escape`); the thermosensory block follows
+        it, newest temperature first and dose last, so a given index inside that block
+        keeps its meaning when ``obs_history`` changes.
+
+        The touch sensors (``config.touch_sensors``; by default a left/right pair per
+        segment plus the two body tips) are exteroceptive, so they sit here rather than
+        in ``proprioception``: on a fenced plate they are the only way the worm can tell
+        it has hit something. Each carries a tonic substrate load and rises ~2.3x on the
+        side meeting an obstacle, with the pair localizing the hit -- see
+        :mod:`...consts` for the measured separation. They are included whether or not
+        the walls exist, since the sensor set belongs to the body, not the arena.
+
+        Note the collision *cost* is computed from mjx's contact table instead,
+        deliberately: this is the noisy channel the policy feels, not the ground truth
+        it is charged against.
 
         ``origin`` is the world origin expressed in the root frame, so its bearing and
         length together encode the worm's world position *and* heading. That is
@@ -1727,9 +1937,8 @@ class Thermotaxis(celegans_base.CelegansEnv):
             [
                 info["prev_action"],
                 self._get_kinematic_sensors(data),
-                # Not implemented for this walker: consts.TOUCH_SENSORS is empty, so
-                # this contributes zero dimensions. Uncomment once the model has them.
-                # self._get_touch_sensors(data),
+                # Exteroceptive, hence here and not in proprioception.
+                self._get_touch_sensors(data),
                 # self._get_origin(data),
                 self._sense_temperature(data, info) - info["setpoint"],
                 jp.reshape(info["dose"] / float(self._config.thermal.dose_scale), (1,)),
@@ -1927,6 +2136,69 @@ class Thermotaxis(celegans_base.CelegansEnv):
         metrics["success/reached_setpoint"] = jp.astype(info["just_reached"], float)
         return bonus
 
+    @_registry.reward("wall_collision")
+    def _wall_collision_cost(self, data, info, metrics, weight) -> float:
+        """Flat per-step cost for being in contact with a wall, blind to how hard.
+
+        Pairs with ``wall_impact``, which prices the same event by force; this term is
+        what discourages *leaning*, which that one's dead zone makes nearly free.
+
+        Also logs the contact rate (``collisions/in_contact`` steps touching,
+        ``wall_hits`` onsets, ``ever_hit_wall`` a per-episode flag, ``wall_contacts``
+        contact points) and the touch vector's norm and peak. Prefer the peak: the norm
+        buries a two-segment spike in 52 sensors' baseline.
+        """
+        touching = jp.astype(info["touching_wall"], jp.float32)
+        cost = -weight * touching
+        metrics["costs/wall_collision"] = metrics["costs/wall_collision/per_step"] = (
+            cost
+        )
+        metrics["collisions/in_contact"] = metrics["collisions/in_contact/per_step"] = (
+            touching
+        )
+        metrics["collisions/wall_hits"] = metrics["collisions/wall_hits/per_step"] = (
+            jp.astype(info["wall_onset"], jp.float32)
+        )
+        metrics["collisions/ever_hit_wall"] = jp.astype(
+            info["just_hit_wall"], jp.float32
+        )
+        metrics["collisions/wall_contacts"] = metrics[
+            "collisions/wall_contacts/per_step"
+        ] = jp.astype(info["wall_contacts"], jp.float32)
+        touch = self._get_touch_sensors(data)
+        metrics["magnitudes/touch"] = metrics["magnitudes/touch/per_step"] = (
+            jp.linalg.norm(touch) if touch.size else jp.zeros(())
+        )
+        metrics["magnitudes/touch_max"] = metrics["magnitudes/touch_max/per_step"] = (
+            jp.max(touch) if touch.size else jp.zeros(())
+        )
+        return cost
+
+    @_registry.reward("wall_impact")
+    def _wall_impact_cost(self, data, info, metrics, weight, force_scale=0.05) -> float:
+        """Per-step cost for hitting a wall hard, graded by the contact force.
+
+        ``cost = -weight * touching * F^2 / (F^2 + force_scale^2)``, with ``F`` the
+        contact normal force in body weights. The Hill squash is quadratic near zero, so
+        a graze scores 0.06 where a matched sigmoid would give 0.13, and it bounds the
+        per-step cost at ``weight``.
+
+        Args:
+            force_scale: Force scoring 0.5, in body weights; the measured median hit.
+        """
+        del data
+        f_sq = jp.square(info["wall_force"])
+        severity = f_sq / (f_sq + force_scale**2)
+        cost = -weight * jp.astype(info["touching_wall"], jp.float32) * severity
+        metrics["costs/wall_impact"] = metrics["costs/wall_impact/per_step"] = cost
+        metrics["magnitudes/wall_force"] = metrics["magnitudes/wall_force/per_step"] = (
+            info["wall_force"]
+        )
+        metrics["magnitudes/wall_severity"] = metrics[
+            "magnitudes/wall_severity/per_step"
+        ] = severity
+        return cost
+
     @_registry.reward("control")
     def _control_cost(self, data, info, metrics, weight) -> float:
         """Cost for control effort (action magnitude)."""
@@ -1990,6 +2262,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
             info["off_plate"], float
         )
         metrics["region/left_plate"] = jp.astype(info["just_left_plate"], float)
+
         return done
 
     @_registry.termination("reached_setpoint")
@@ -2197,7 +2470,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
         lx, ly = self._field_extent()
         floor = spec.geom("floor")
         floor.size = [lx, ly, float(floor.size[2])]
-        self._add_boundary_sites(spec, np.asarray(info["region"], dtype=float))
+        # A fenced plate already has a visible boundary: the wall geoms themselves.
+        if not self.has_walls:
+            self._add_boundary_sites(spec, np.asarray(info["region"], dtype=float))
 
         # Dimensions come from the image, not from `tex_resolution`: the texture is
         # sized against the plate and scaled up to cover the falloff at the same
@@ -2405,7 +2680,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 because the two want opposite answers on a zoomed view: the worm marker
                 covers the body there, while the edge is exactly what you want to watch
                 the body cross. Needs ``overlay_gradient`` (the beads live on the same
-                render-only model as the field).
+                render-only model as the field). Ignored on a fenced plate
+                (``walls.enabled``), where the boundary is real geometry the scene draws
+                on its own.
             fps: Video frame rate (defaults to ``1 / ctrl_dt``).
             vid_path: If given, also write the frames to this path.
 
@@ -2468,26 +2745,18 @@ class Thermotaxis(celegans_base.CelegansEnv):
 
             views = []
             for cam, is_overhead in resolved_cams:
-                # Site visibility: on the overhead view show only the worm_marker
-                # (group 3) and hide the model's body sites (groups 0-2); on the zoomed
-                # gait view hide all sites so the worm body/gait is unobstructed. A
-                # user-supplied scene_option is respected as-is.
+                # Overhead shows only the worm marker; the zoomed gait view hides every
+                # site so the body is unobstructed. A user scene_option wins.
                 if scene_option is not None:
                     view_opt = scene_option
                 else:
                     view_opt = mujoco.MjvOption()
                     show_site = show_markers and is_overhead
-                    # Group 4 (the plate-edge beads) is on for BOTH views: the crossing
-                    # is what it is there to show, and on the zoomed view it is the only
-                    # cue that the worm has left the plate.
-                    view_opt.sitegroup[:] = [
-                        0,
-                        0,
-                        0,
-                        1 if show_site else 0,
-                        1 if show_boundary else 0,
-                        0,
-                    ]
+                    # The plate-edge beads show on both views: the crossing is what they
+                    # are for. Unfenced only -- a fenced plate has no beads.
+                    view_opt.sitegroup[:] = 0
+                    view_opt.sitegroup[_WORM_SITE_GROUP] = 1 if show_site else 0
+                    view_opt.sitegroup[_BOUNDARY_SITE_GROUP] = 1 if show_boundary else 0
                 renderer.update_scene(mj_data, camera=cam, scene_option=view_opt)
                 scene = renderer.scene
 
@@ -2507,7 +2776,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 # which are sized to the worm and so land sub-pixel at arena scale. Same
                 # boundary, same colour, drawn per frame at a thickness that scales with
                 # the framed extent so it stays a hairline at any plate size.
-                if show_boundary and is_overhead:
+                #
+                # Skipped when fenced: the wall geoms already draw the boundary.
+                if show_boundary and is_overhead and not self.has_walls:
                     thick = 0.01 * extent
                     bars = (
                         ((plate_lx + thick, thick, thick), (0.0, -plate_ly)),
@@ -2741,9 +3012,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 linewidths=1.2,
                 linestyles="--",
             )
-            # The plate edge: no longer a boundary (nothing terminates there), but the
-            # line where the gradient stops being the plate's and starts being the
-            # gaussian falloff, so it is worth seeing the worm cross it.
+            # The plate edge: not a boundary (nothing terminates there), just the line
+            # where the gradient stops being the plate's and starts being the gaussian
+            # falloff, so it is worth seeing the worm cross it.
             ax.add_patch(
                 plt.Rectangle(
                     (-plate_lx, -plate_ly),
@@ -2755,6 +3026,21 @@ class Thermotaxis(celegans_base.CelegansEnv):
                     alpha=0.6,
                 )
             )
+            # The walls, drawn explicitly since this view has no geometry of its own.
+            # They coincide with the plate edge unless the extent is randomized.
+            if self.has_walls:
+                wall_lx, wall_ly = self._wall_extent()
+                ax.add_patch(
+                    plt.Rectangle(
+                        (-wall_lx, -wall_ly),
+                        2 * wall_lx,
+                        2 * wall_ly,
+                        fill=False,
+                        edgecolor="white",
+                        linewidth=2.0,
+                        alpha=0.95,
+                    )
+                )
             ax.plot(
                 setpoint_loc[0],
                 setpoint_loc[1],

@@ -336,6 +336,161 @@ class CelegansEnv(mjx_env.MjxEnv):
                             )
                             raise e
 
+    def _add_walls(
+        self,
+        boxes: Sequence[Tuple[str, Sequence[float], Sequence[float]]],
+        friction: Tuple[float, ...] = BASE_CONFIG.friction,
+        solimp: Tuple[float, ...] = BASE_CONFIG.solimp,
+        solref: Tuple[float, ...] = BASE_CONFIG.solref,
+        solreffriction: Tuple[float, ...] = BASE_CONFIG.solreffriction,
+        contact_geom: Optional[mujoco.mjtGeom] = mujoco.mjtGeom.mjGEOM_CAPSULE,
+        rgba: Tuple[float, float, float, float] = (0.75, 0.75, 0.8, 1.0),
+        pair_with_walker: bool = True,
+    ) -> List[str]:
+        """Adds box wall geoms and pairs them with the walker's contact geoms.
+
+        Shared by :meth:`add_grid_walls` and :meth:`add_border_walls`, which differ only
+        in the boxes they lay out.
+
+        Args:
+            boxes: One ``(name, pos, half_size)`` per wall, in model units.
+            friction, solimp, solref, solreffriction: Contact parameters for the
+                walker/wall pairs, in MuJoCo order (see :meth:`add_worm`).
+            contact_geom: Walker geom type to pair with the walls.
+            rgba: Wall colour.
+            pair_with_walker: Add an explicit pair per walker geom / wall so contacts
+                use the parameters above. Costs ``n_bodies * n_walls`` pairs; disable to
+                fall back on contype/conaffinity filtering with the model's defaults.
+
+        Returns:
+            The names of the wall geoms that were added.
+        """
+        wall_names: List[str] = []
+        for name, pos, size in boxes:
+            self._spec.worldbody.add_geom(
+                name=name,
+                type=mujoco.mjtGeom.mjGEOM_BOX,
+                pos=list(pos),
+                size=list(size),
+                rgba=rgba,
+                # Matches the floor: walls never collide with each other, but the
+                # walker's contact geoms (contype=1) still hit them.
+                contype=0,
+                conaffinity=1,
+                condim=3,
+            )
+            wall_names.append(name)
+
+        if not pair_with_walker:
+            return wall_names
+
+        for body_name in self.body_names:
+            body = self._spec.body(f"{body_name}{self.suffix}")
+            for geom in body.geoms:
+                if geom.type == contact_geom:
+                    for name in wall_names:
+                        self._spec.add_pair(
+                            name=f"{body_name}_{name}",
+                            geomname1=geom.name,
+                            geomname2=name,
+                            condim=3,
+                            friction=friction,
+                            solimp=solimp,
+                            solref=solref,
+                            solreffriction=solreffriction,
+                        )
+        return wall_names
+
+    def add_grid_walls(
+        self,
+        n_cells: int = 4,
+        cell_size: float = 0.2,
+        thickness: float = 0.04,
+        height: float = 0.02,
+        base_z: float = 0.0,
+        **wall_kwargs: Any,
+    ) -> List[str]:
+        """Add axis-aligned walls dividing the arena into an ``n_cells`` square grid.
+
+        Must be called *after* :meth:`add_worm`, since it pairs every wall with the
+        walker's contact geoms by their suffixed names -- the same way
+        :meth:`add_worm` pairs those geoms with the floor, so wall contacts inherit
+        the task's tuned contact parameters instead of the arena's defaults.
+
+        Args:
+            n_cells: Number of cells per side, so ``n_cells + 1`` walls per axis.
+            cell_size: Edge length of one cell, in model units.
+            thickness: Wall thickness. MuJoCo has no continuous collision detection,
+                so keep this above the walker's per-step displacement or a fast
+                walker will tunnel through.
+            height: How far each wall rises above ``base_z``.
+            base_z: Bottom of the walls. Defaults to the floor surface; lower it if
+                the walker's resting height sits below the floor plane.
+            **wall_kwargs: Contact parameters, colour and pairing -- see
+                :meth:`_add_walls`.
+
+        Returns:
+            The names of the wall geoms that were added.
+        """
+        span = n_cells * cell_size
+        half = span / 2
+        offsets = [-half + i * cell_size for i in range(n_cells + 1)]
+        # Overhang the ends by a half thickness so the grid corners close up.
+        long_half = half + thickness / 2
+
+        boxes = []
+        for axis, label in ((0, "x"), (1, "y")):
+            for offset in offsets:
+                pos = [0.0, 0.0, base_z + height / 2]
+                pos[axis] = offset
+                size = [long_half, long_half, height / 2]
+                size[axis] = thickness / 2
+                boxes.append((f"wall_{label}{offset:+.4g}", pos, size))
+        return self._add_walls(boxes, **wall_kwargs)
+
+    def add_border_walls(
+        self,
+        lx: float,
+        ly: float,
+        thickness: float = 0.04,
+        height: float = 0.02,
+        base_z: float = 0.0,
+        margin: float = 0.0,
+        **wall_kwargs: Any,
+    ) -> List[str]:
+        """Adds four walls fencing in the rectangle ``|x| <= lx``, ``|y| <= ly``.
+
+        Unlike :meth:`add_grid_walls`, the walls sit *outside* the rectangle rather than
+        centred on its edges, so the whole enclosed area stays reachable. Must be called
+        after :meth:`add_worm`.
+
+        Args:
+            lx, ly: Half-extents of the enclosed rectangle, in model units.
+            thickness: Wall thickness. MuJoCo has no continuous collision detection, so
+                keep this above the walker's per-step displacement to avoid tunnelling.
+            height: How far each wall rises above ``base_z``.
+            base_z: Bottom of the walls. Put it below the walker's resting depth if it
+                sinks into a soft floor, or the walker slips underneath.
+            margin: Slack outside the rectangle before the walls' inner faces.
+            **wall_kwargs: Contact parameters, colour and pairing; see
+                :meth:`_add_walls`.
+
+        Returns:
+            Names of the four wall geoms, ordered ``-x, +x, -y, +y``.
+        """
+        half_t = thickness / 2
+        inner_x, inner_y = lx + margin, ly + margin
+        # Overhang the long direction so the corners close up.
+        long_x, long_y = inner_x + thickness, inner_y + thickness
+        z = base_z + height / 2
+        boxes = [
+            ("wall_xneg", [-(inner_x + half_t), 0.0, z], [half_t, long_y, height / 2]),
+            ("wall_xpos", [inner_x + half_t, 0.0, z], [half_t, long_y, height / 2]),
+            ("wall_yneg", [0.0, -(inner_y + half_t), z], [long_x, half_t, height / 2]),
+            ("wall_ypos", [0.0, inner_y + half_t, z], [long_x, half_t, height / 2]),
+        ]
+        return self._add_walls(boxes, **wall_kwargs)
+
     def add_ghost(
         self,
         rescale_factor: float = 1.0,
@@ -811,7 +966,9 @@ class CelegansEnv(mjx_env.MjxEnv):
             data: MuJoCo simulation data.
 
         Returns:
-            Array of touch sensor readings.
+            Flat array of touch sensor readings, one per name in
+            ``touch_sensor_names``, empty when the walker has none. Ravelled rather
+            than stacked so it concatenates straight into an observation vector.
         """
         touches = [
             data.bind(
@@ -819,7 +976,9 @@ class CelegansEnv(mjx_env.MjxEnv):
             ).sensordata
             for name in self.touch_sensor_names
         ]
-        return jp.array(touches)
+        if not touches:
+            return jp.zeros(0)
+        return jp.concatenate([jp.reshape(touch, (-1,)) for touch in touches])
 
     def _get_origin(self, data: mjx.Data) -> jp.ndarray:
         """Get origin position in the torso frame.
