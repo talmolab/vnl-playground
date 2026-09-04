@@ -1,28 +1,19 @@
-"""Task-level utilities: MuJoCo spec editing (scaling, recoloring) and the
-per-episode sampling helpers environments share for randomizing locations.
+"""Task-level utilities: MuJoCo spec editing and per-episode sampling helpers.
 
-Randomizable config values use one convention: an *interval*, the mapping
-``{"low": ..., "high": ...}``, validated once at construction with
-:func:`resolve_interval` and sampled per episode with :func:`sample_interval`.
-``low == high`` is the deterministic case and consumes no randomness. A plain scalar in
-a config is therefore always a fixed value -- the two are never interchangeable, so a
-parameter's shape alone says whether it can vary.
-
-(An older leaf-level *bounds* convention, where a length-2 iterable meant
-``[low, high]``, was removed: it made ``(2.0, 2.0)`` ambiguous between a coordinate and
-a pair of bounds, which cost every consumer a per-argument rule to disambiguate.)
-
-The fixed-vs-sampled branch is decided on *static* config, so a deterministic value
-compiles to a constant under ``jit``/``vmap``.
+Randomizable config values use one convention: the mapping ``{"low", "high"}``,
+validated at construction by :func:`resolve_interval` and sampled per episode by
+:func:`sample_interval`. A plain scalar is therefore always deterministic, and so is
+``low == high`` -- which, being a test on static config, compiles to a constant under
+``jit``/``vmap`` and consumes no randomness.
 """
 
 import warnings
-from typing import Any, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 import jax
 import jax.numpy as jp
 import numpy as np
-
 
 # --------------------------------------------------------------------- sampling
 
@@ -33,21 +24,17 @@ def is_scalar(x: Any) -> bool:
 
 
 def resolve_interval(
-    spec: Any, name: str, extent: Optional[float] = None
-) -> Tuple[float, float]:
+    spec: Any, name: str, extent: float | None = None
+) -> tuple[float, float]:
     """Validate a ``{"low", "high"}`` interval and return it as ``(low, high)`` floats.
 
-    Resolve config intervals once, at construction, so the deterministic-vs-sampled
-    branch in :func:`sample_interval` is decided at trace time and the per-episode
-    path never touches the ``ConfigDict``.
+    Call once at construction, so the per-episode path never touches the ``ConfigDict``.
 
     Args:
-        spec: Mapping with ``low`` / ``high`` scalar keys. ``low == high`` means a
-            deterministic value.
+        spec: Mapping with ``low`` / ``high`` scalar keys.
         name: Config key name, used in error and warning messages.
-        extent: Optional half-extent of the region the interval is meant to stay
-            inside. Exceeding it only *warns* -- placing a walker on or just past a
-            region edge is usually legal, just rarely what was meant.
+        extent: Optional half-extent the interval should stay inside. Exceeding it only
+            warns -- a walker on or just past a region edge is legal, just rarely meant.
 
     Returns:
         ``(low, high)`` as plain floats.
@@ -59,8 +46,7 @@ def resolve_interval(
         low, high = float(spec["low"]), float(spec["high"])
     except (TypeError, KeyError, IndexError, ValueError) as exc:
         raise ValueError(
-            f"{name} must be a mapping with 'low' and 'high' scalar keys; "
-            f"got {spec!r}."
+            f"{name} must be a mapping with 'low' and 'high' scalar keys; got {spec!r}."
         ) from exc
     if low > high:
         raise ValueError(f"{name} has low ({low}) > high ({high}).")
@@ -72,19 +58,8 @@ def resolve_interval(
     return low, high
 
 
-def sample_interval(interval: Tuple[float, float], key: jax.Array) -> jp.ndarray:
-    """Draw one coordinate: ``U(low, high)``, or the constant if the two match.
-
-    The equality test is on static config, so a deterministic coordinate compiles
-    to a constant and consumes no randomness.
-
-    Args:
-        interval: ``(low, high)`` floats, e.g. from :func:`resolve_interval`.
-        key: Random key, used only when ``low != high``.
-
-    Returns:
-        A scalar array.
-    """
+def sample_interval(interval: tuple[float, float], key: jax.Array) -> jp.ndarray:
+    """Draw one coordinate: ``U(low, high)``, or the constant if the two match."""
     low, high = interval
     if low == high:
         return jp.asarray(low, dtype=jp.float32)
@@ -92,24 +67,17 @@ def sample_interval(interval: Tuple[float, float], key: jax.Array) -> jp.ndarray
 
 
 def sample_intervals(
-    intervals: Sequence[Tuple[float, float]], key: jax.Array
+    intervals: Sequence[tuple[float, float]], key: jax.Array
 ) -> jp.ndarray:
-    """Sample several :func:`sample_interval` coordinates into one stacked vector.
+    """Sample one coordinate per interval into a ``(len(intervals),)`` vector.
 
-    Each interval gets its own key split off ``key``, so the coordinates are
-    independent and a deterministic axis does not shift the stream for the others.
-
-    Args:
-        intervals: Sequence of ``(low, high)`` pairs, one per axis.
-        key: Random key.
-
-    Returns:
-        Float array of shape ``(len(intervals),)``.
+    Each interval gets its own key split, so a deterministic axis does not shift the
+    stream for the others.
     """
     keys = jax.random.split(key, len(intervals))
-    return jp.stack(
-        [sample_interval(iv, k) for iv, k in zip(intervals, keys)]
-    ).astype(jp.float32)
+    return jp.stack([sample_interval(iv, k) for iv, k in zip(intervals, keys)]).astype(
+        jp.float32
+    )
 
 
 # ------------------------------------------------------------------ spec editing
