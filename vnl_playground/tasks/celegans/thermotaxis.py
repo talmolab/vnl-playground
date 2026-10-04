@@ -449,6 +449,12 @@ class Thermotaxis(celegans_base.CelegansEnv):
         self._wall_geom_ids = np.array(
             [self.mj_model.geom(name).id for name in self._wall_names], dtype=np.int32
         )
+        # The two backends store contacts differently; pick the reader once.
+        self._wall_contact_state = (
+            self._wall_contact_state_warp
+            if str(self.get_param("mujoco_impl")).lower() == "warp"
+            else self._wall_contact_state_jax
+        )
         # Normalizes the contact force into body weights; measured off the model so it
         # follows `rescale_factor` and gravity.
         self._worm_weight = float(
@@ -624,32 +630,53 @@ class Thermotaxis(celegans_base.CelegansEnv):
         margin = float(self._config.walls.margin)
         return lx + margin, ly + margin
 
-    @staticmethod
-    def _mjx_impl(data: mjx.Data):
-        """MJX's solver arrays; ``data._impl`` where this version has it."""
-        return getattr(data, "_impl", data)
+    def _wall_force(self, active, adr, efc_force) -> tuple:
+        """Shared tail of the two backends: ``(n_contacts, force in body weights)``.
 
-    def _wall_contact_state(self, data: mjx.Data) -> tuple:
-        """Active worm/wall contacts now, as ``(n_contacts, normal_force)``.
+        Args:
+            active: Per-contact mask of real, penetrating worm/wall contacts.
+            adr: Per-contact index of the contact's NORMAL row in ``efc_force``.
+            efc_force: The solver's constraint forces.
+        """
+        # An inactive row's address is not a valid index, so clamp before gathering and
+        # let `active` (not the gather) decide what counts.
+        normal = jp.where(active, efc_force[jp.clip(adr, 0, efc_force.shape[0] - 1)], 0.0)
+        return jp.sum(active).astype(jp.int32), jp.sum(normal) / self._worm_weight
 
-        MJX leaves unused contact rows at a non-negative distance, so ``dist < 0`` means
-        both penetrating and real. Force is in body weights (measured p10 0.011, median
-        0.046, p90 0.120); both are 0 on an unfenced plate.
+    def _wall_contact_state_jax(self, data: mjx.Data) -> tuple:
+        """Active worm/wall contacts under the jax impl, which keeps a fixed table.
+
+        Unused rows sit at a non-negative distance, so ``dist < 0`` means both
+        penetrating and real.
         """
         if not self.has_walls:
             return jp.zeros((), dtype=jp.int32), jp.zeros(())
-        impl = self._mjx_impl(data)
+        impl = data._impl
         contact = impl.contact
         is_wall = jp.any(
             jp.isin(contact.geom, jp.asarray(self._wall_geom_ids)), axis=-1
         )
         active = jp.logical_and(contact.dist < 0.0, is_wall)
-        # An inactive row's efc_address is not a valid index, so clamp before gathering
-        # and let `active` (not the gather) decide what counts.
-        adr = jp.clip(contact.efc_address, 0, impl.efc_force.shape[0] - 1)
-        normal = jp.where(active, impl.efc_force[adr], 0.0)
-        force = jp.sum(normal) / self._worm_weight
-        return jp.sum(active).astype(jp.int32), force
+        return self._wall_force(active, contact.efc_address, impl.efc_force)
+
+    def _wall_contact_state_warp(self, data: mjx.Data) -> tuple:
+        """Active worm/wall contacts under the warp impl.
+
+        Warp names its contact fields flat (``contact__dist``) and fills the buffer
+        dynamically, so only the first ``nacon`` rows are real -- a distance test alone
+        would read stale ones. ``efc_address`` is 2D here, one column per constraint row
+        of the contact, and column 0 is the normal.
+        """
+        if not self.has_walls:
+            return jp.zeros((), dtype=jp.int32), jp.zeros(())
+        impl = data._impl
+        adr = impl.contact__efc_address[:, 0]
+        is_wall = jp.any(
+            jp.isin(impl.contact__geom, jp.asarray(self._wall_geom_ids)), axis=-1
+        )
+        real = jp.arange(adr.shape[0]) < impl.nacon[0]
+        active = real & (adr >= 0) & is_wall & (impl.contact__dist < 0.0)
+        return self._wall_force(active, adr, impl.efc__force)
 
     # ------------------------------------------------------- exp_scale autotuning
     def _spawn_centroid_offset(self) -> jp.ndarray:

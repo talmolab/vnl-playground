@@ -30,7 +30,10 @@ LATERAL_TOUCH_SENSORS: list[str] = [f"touch{i}_l" for i in range(1, 26)] + [
 ]
 
 # Thin coaxial sites (radius 0.5r) that miss the floor: 99.5% precision but 38% recall,
-# i.e. a hard-hit channel rather than a contact detector. Baseline-free.
+# i.e. a hard-hit channel rather than a contact detector. Baseline-free. Defined only in
+# CELEGANS_TOUCH_XML_PATH -- every sensor in a model is evaluated every physics step
+# whether the obs reads it or not, and under the mjx jax backend that costs
+# O(sites x contacts). Point walker_xml_path at the touch model to use these.
 CORE_TOUCH_SENSORS: list[str] = [f"touch{i}_core" for i in range(1, 26)]
 
 # Body-tip spheres: the head-on / tail-first channel, ~30000x higher when that tip loads.
