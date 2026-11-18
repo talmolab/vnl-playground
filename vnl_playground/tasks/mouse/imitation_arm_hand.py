@@ -23,6 +23,7 @@ from mujoco import mjx
 from mujoco_playground._src import mjx_env
 
 from vnl_playground.tasks.mouse import contact_presets, spindle_obs
+from vnl_playground.tasks.mouse import spindle_obs_mileusnic
 from vnl_playground.tasks.mouse.consts import (
     janelia_scott_v1_xml_path,
     janelia_scott_v2_xml_path,
@@ -1481,4 +1482,204 @@ class MouseImitationArmHandSpindle(MouseImitationArmHandScottV1):
             # indices.
             js = jp.asarray(self._joystick_idx)
             return jp.concatenate([data.qpos[js], data.qvel[js], ia, ii])
+        return jp.concatenate([data.qpos, data.qvel, ia, ii])
+
+
+def default_config_scott_v2_mileusnic(
+    variant: str = "wrist_forearm", mode: str = "add", gamma: str = "policy"
+) -> config_dict.ConfigDict:
+    """The scott_v2 config plus Mileusnic (2006) muscle-spindle afferents.
+
+    A new config, off by default, beside `default_config_scott_v2_spindle`
+    (Enander): existing runs stay reproducible. User 2026-11-17: "Mileusnic
+    wrapper as an option not a default so that in the second training with
+    spindle, the MLP will produce also 52 for gamma dynamic and 52 for statics".
+
+    `mode`, what happens to proprioception:
+      "add"     -- qpos + qvel + Ia 52 + II 52
+      "replace" -- Ia 52 + II 52 only
+    `gamma`, where the fusimotor drive comes from:
+      "policy"  -- the action is [alpha 52, gamma_static 52, gamma_dynamic 52]
+                   (156); each gamma in [0, 1] of `spindle_max_drive_pps`
+      "fixed"   -- the action stays the 52 muscles; both gammas are the
+                   constants `spindle_gamma_static` / `spindle_gamma_dynamic`
+
+    Observation and (for "policy") action sizes change, so checkpoints of
+    other configs cannot be warm-started from.
+    """
+    cfg = default_config_scott_v2(variant)
+    if mode not in spindle_obs_mileusnic.SPINDLE_MODES:
+        raise ValueError(
+            f"unknown spindle mode {mode!r}; expected one of "
+            f"{spindle_obs_mileusnic.SPINDLE_MODES}"
+        )
+    if gamma not in spindle_obs_mileusnic.GAMMA_MODES:
+        raise ValueError(
+            f"unknown spindle gamma {gamma!r}; expected one of "
+            f"{spindle_obs_mileusnic.GAMMA_MODES}"
+        )
+    cfg.spindle_obs_mode = mode
+    cfg.spindle_gamma = gamma
+    cfg.spindle_gamma_static = 0.0     # gamma == "fixed": drive in [0, 1] of max
+    cfg.spindle_gamma_dynamic = 0.0
+    cfg.spindle_max_drive_pps = 150.0  # the package's default; the paper drives to 150
+    # pps -> observation units. Frozen: the paper's Fig. 3 axes (Ia to 450 pps,
+    # II to 150 pps). The afferents are unbounded; brax normalises on top.
+    cfg.spindle_ia_scale = 450.0
+    cfg.spindle_ii_scale = 150.0
+    cfg.spindle_substeps = 16          # the package's default (accuracy, its README)
+    return cfg
+
+
+class MouseImitationArmHandMileusnic(MouseImitationArmHandScottV1):
+    """scottV1/V2 rig with Mileusnic spindle afferents, and optionally gamma actions.
+
+    Differs from its baseline (`MouseImitationArmHandScottV1`) in what the
+    policy perceives (Ia, II per muscle) and, with `spindle_gamma == "policy"`,
+    in what it commands: 52 muscle excitations followed by 52 gamma-static and
+    52 gamma-dynamic drives. Rewards and terminations are untouched; with no
+    control-cost terms in the reward nothing but the spindles reads the gammas.
+
+    Order within one env step: muscles (the first 52 actions) -> physics ->
+    spindles advanced over the control step from the post-step muscle length
+    and velocity with THIS step's gammas -> the afferents enter the observation
+    the policy reads next. So there is one control step of afferent latency, as
+    in `MouseImitationArmHandSpindle`.
+
+    The spindle state is in `state.info` (`spindle_tension`,
+    `spindle_tension_rate`, `spindle_activation`, each (52, 3); the last
+    afferents `spindle_ia`, `spindle_ii`). `reset` puts it at the equilibrium
+    for the reset pose with zero drive; the training wrapper's full reset
+    (wrap_for_brax_training(full_reset=True), which the trainer uses) replaces
+    `info` per finished environment, so no tension leaks across episodes.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        cfg = self._config
+        self._spindle_mode = cfg.get("spindle_obs_mode", "add")
+        if self._spindle_mode not in spindle_obs_mileusnic.SPINDLE_MODES:
+            raise ValueError(
+                f"unknown spindle_obs_mode {self._spindle_mode!r}; expected "
+                f"one of {spindle_obs_mileusnic.SPINDLE_MODES}"
+            )
+        if cfg.get("spindle_gamma", "policy") not in spindle_obs_mileusnic.GAMMA_MODES:
+            raise ValueError(
+                f"unknown spindle_gamma {cfg.spindle_gamma!r}; expected one of "
+                f"{spindle_obs_mileusnic.GAMMA_MODES}"
+            )
+        # Built once, on the host, from the real model. Never rebuild this
+        # inside a jitted step.
+        self._spindle_params = spindle_obs_mileusnic.build_spindle_params(
+            self.mj_model, dt=cfg.ctrl_dt, substeps=cfg.get("spindle_substeps", 16)
+        )
+
+    @property
+    def action_size(self) -> int:
+        nu = self._mjx_model.nu
+        return 3 * nu if self._config.get("spindle_gamma", "policy") == "policy" else nu
+
+    def _spindle_metrics(self, ia, ii, gamma_static, gamma_dynamic):
+        return {
+            "spindle/ia_mean_pps": jp.mean(ia),
+            "spindle/ii_mean_pps": jp.mean(ii),
+            "spindle/gamma_static_mean": jp.mean(jp.clip(gamma_static, 0.0, 1.0)),
+            "spindle/gamma_dynamic_mean": jp.mean(jp.clip(gamma_dynamic, 0.0, 1.0)),
+        }
+
+    def reset(
+        self,
+        rng: jax.Array,
+        clip_idx: Optional[int] = None,
+        start_frame: Optional[int] = None,
+    ) -> mjx_env.State:
+        state = super().reset(rng, clip_idx, start_frame)
+        sp, ia, ii = spindle_obs_mileusnic.reset_state(state.data, self._spindle_params)
+        info = dict(state.info)
+        info.update(
+            spindle_tension=sp.tension,
+            spindle_tension_rate=sp.tension_rate,
+            spindle_activation=sp.activation,
+            spindle_ia=ia,
+            spindle_ii=ii,
+        )
+        zero = jp.zeros(self._mjx_model.nu)
+        metrics = dict(state.metrics)
+        metrics.update(self._spindle_metrics(ia, ii, zero, zero))
+        obs = self._get_obs(state.data, info)
+        return state.replace(obs=obs, info=info, metrics=metrics)
+
+    def step(
+        self,
+        state: mjx_env.State,
+        action: jax.Array,
+    ) -> mjx_env.State:
+        cfg = self._config
+        nu = self._mjx_model.nu
+        if cfg.get("spindle_gamma", "policy") == "policy":
+            alpha, gamma_s, gamma_d = action[:nu], action[nu:2 * nu], action[2 * nu:]
+        else:
+            alpha = action
+            gamma_s = jp.full(nu, cfg.get("spindle_gamma_static", 0.0))
+            gamma_d = jp.full(nu, cfg.get("spindle_gamma_dynamic", 0.0))
+
+        n_steps = int(cfg.ctrl_dt / cfg.sim_dt)
+        data = mjx_env.step(self.mjx_model, state.data, alpha, n_steps)
+
+        info = state.info
+        data = self._override_ik_dims(data, info)
+
+        sp = spindle_obs_mileusnic.SpindleState(
+            tension=info["spindle_tension"],
+            tension_rate=info["spindle_tension_rate"],
+            activation=info["spindle_activation"],
+        )
+        ia, ii, sp = spindle_obs_mileusnic.step_state(
+            data, sp, self._spindle_params, gamma_s, gamma_d,
+            cfg.get("spindle_max_drive_pps", 150.0),
+        )
+        info["spindle_tension"] = jp.nan_to_num(sp.tension)
+        info["spindle_tension_rate"] = jp.nan_to_num(sp.tension_rate)
+        info["spindle_activation"] = jp.nan_to_num(sp.activation)
+        info["spindle_ia"] = jp.nan_to_num(ia)
+        info["spindle_ii"] = jp.nan_to_num(ii)
+
+        last_valid_frame = self._clip_length() - cfg.reference_length - 1
+        truncated = self._get_cur_frame(data, info) > last_valid_frame
+        info["truncated"] = jp.astype(truncated, float)
+        info["prev_action"] = state.info["action"]
+        info["action"] = action
+
+        obs = self._get_obs(data, info)
+        terminated = self._is_done(data, info, state.metrics)
+        done = jp.logical_or(terminated, info["truncated"])
+        reward = self._get_reward(data, info, state.metrics)
+        reward = jp.nan_to_num(reward)
+
+        state = state.replace(
+            data=data,
+            obs=obs,
+            info=info,
+            reward=reward,
+            done=done.astype(float),
+        )
+        current_frame = self._get_cur_frame(data, info)
+        state.metrics["current_frame"] = jp.astype(current_frame, float)
+        state.metrics.update(
+            self._spindle_metrics(info["spindle_ia"], info["spindle_ii"], gamma_s, gamma_d)
+        )
+        return state
+
+    def _get_proprioception(
+        self, data: mjx.Data, info: Mapping[str, Any]
+    ) -> jp.ndarray:
+        """Proprioception, with the scaled spindle afferents added or substituted."""
+        cfg = self._config
+        zero = jp.zeros(self._mjx_model.nu)
+        # The base reset builds an observation before the spindle state exists;
+        # `reset` above rebuilds it with the afferents.
+        ia = info.get("spindle_ia", zero) / cfg.get("spindle_ia_scale", 450.0)
+        ii = info.get("spindle_ii", zero) / cfg.get("spindle_ii_scale", 150.0)
+        if cfg.get("spindle_obs_mode", "add") == "replace":
+            return jp.concatenate([ia, ii])
         return jp.concatenate([data.qpos, data.qvel, ia, ii])

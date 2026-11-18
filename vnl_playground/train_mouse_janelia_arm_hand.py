@@ -56,6 +56,7 @@ from vnl_playground.tasks.mouse.imitation_arm_hand import (
     MouseImitationArmHand,
     MouseImitationArmHandArmOnly,
     MouseImitationArmHandJoystickOnly,
+    MouseImitationArmHandMileusnic,
     MouseImitationArmHandScottV1,
     MouseImitationArmHandSpindle,
     default_config,
@@ -64,6 +65,7 @@ from vnl_playground.tasks.mouse.imitation_arm_hand import (
     default_config_v23,
     default_config_scott_v1,
     default_config_scott_v2,
+    default_config_scott_v2_mileusnic,
     default_config_scott_v2_spindle,
     default_config_v25,
 )
@@ -271,6 +273,23 @@ def parse_args():
     )
 
     p.add_argument(
+        "--mileusnic-obs", action="store_true",
+        help="Add Mileusnic (2006) muscle-spindle afferents (Ia, II) to the "
+             "observation, using default_config_scott_v2_mileusnic and "
+             "MouseImitationArmHandMileusnic. Implies the scott_v2 rig; not "
+             "the default. --spindle-mode add | replace (replace_arm is the "
+             "Enander option). With --spindle-gamma policy the action becomes "
+             "[52 muscles, 52 gamma-static, 52 gamma-dynamic] = 156, so "
+             "checkpoints of other configs cannot be warm-started from."
+    )
+    p.add_argument(
+        "--spindle-gamma", type=str, default="policy", choices=["policy", "fixed"],
+        help="With --mileusnic-obs: 'policy' = the policy outputs both "
+             "fusimotor drives per muscle; 'fixed' = both held at the config's "
+             "constants (0), action stays 52."
+    )
+
+    p.add_argument(
         "--joystick-only-obs", action="store_true",
         help="Replace the 78-dim imitation target (27 joint deltas + 17 tracked "
              "bodies x 3) with the joystick's own 2-dim next-frame delta, so the "
@@ -383,7 +402,18 @@ if args.joystick_only_obs and args.arm_only_obs:
         "composable: the first supervises only the joystick, the second only "
         "the arm. Passing both would silently give you the arm-only env."
     )
-if args.spindle_obs:
+if args.mileusnic_obs:
+    if (args.no_joystick or args.v23 or args.raw_joystick or args.v25 or args.scott_v1
+            or args.spindle_obs or args.joystick_only_obs or args.arm_only_obs):
+        raise SystemExit(
+            "--mileusnic-obs implies the scott_v2 rig and cannot be combined "
+            "with another rig flag, --spindle-obs or the *-only-obs classes."
+        )
+    env_cfg = default_config_scott_v2_mileusnic(
+        mode=args.spindle_mode, gamma=args.spindle_gamma)
+    print(f"Mileusnic spindle observations: mode={args.spindle_mode}, "
+          f"gamma={args.spindle_gamma}")
+elif args.spindle_obs:
     if args.no_joystick or args.v23 or args.raw_joystick or args.v25 or args.scott_v1:
         raise SystemExit(
             "--spindle-obs implies the scott_v2 rig and cannot be combined "
@@ -631,6 +661,8 @@ if args.xml_path is not None:
     _walker = os.path.splitext(os.path.basename(args.xml_path))[0]
     _walker = _walker.removeprefix("mouse_forelimb_right_")
     env_name = f"{_walker}-spindle-{args.spindle_mode}" if args.spindle_obs else _walker
+    if args.mileusnic_obs:
+        env_name = f"{_walker}-mileusnic-{args.spindle_mode}-gamma-{args.spindle_gamma}"
 SUFFIX = None
 FINETUNE_PATH = args.finetune_path
 
@@ -896,12 +928,14 @@ if __name__ == "__main__":
     # pair rows from MJX's own static list, so the three added geoms are picked
     # up without a code change.
     env_cls = (MouseImitationArmHandScottV1
-               if (args.scott_v1 or args.scott_v2) else MouseImitationArmHand)
+               if (args.scott_v1 or args.scott_v2 or args.mileusnic_obs) else MouseImitationArmHand)
     # Spindle afferents: same rig and rewards as scott_v2, only the
     # proprioception vector differs. Checked after the scott_* branch so it
     # wins regardless of flag order.
     if args.spindle_obs:
         env_cls = MouseImitationArmHandSpindle
+    if args.mileusnic_obs:
+        env_cls = MouseImitationArmHandMileusnic
     # --joystick-only-obs swaps in the A1 subclass, which returns a 2-dim
     # imitation target (the joystick's own next-frame delta) instead of the
     # 78-dim arm reference. Paired at the launch line with --drop-reward for
