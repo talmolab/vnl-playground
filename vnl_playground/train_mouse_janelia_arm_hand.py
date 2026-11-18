@@ -168,6 +168,14 @@ def parse_args():
     )
     p.add_argument("--njmax", type=int, default=None, help="Override cfg.njmax (per world).")
     p.add_argument(
+        "--clip-length", type=int, default=None,
+        help="Use only the first N frames of every reference clip (cfg.clip_length; "
+             "default: the clips' native length). The episode-length check below then "
+             "spans N frames, so pass --episode-length N / (ctrl_dt * mocap_hz) with it. "
+             "For clips longer than the movement of interest, e.g. the water-reaching "
+             "clips (126 frames at 200 Hz, of which the paper trained on the first 60)."
+    )
+    p.add_argument(
         "--integrator", default=None,
         choices=["euler", "implicit", "implicitfast", "rk4"],
         help="Override cfg.integrator. The env hardcodes 'euler'; a stiff "
@@ -440,6 +448,9 @@ for _ov in args.reward_override:
     env_cfg.reward_terms[_term][_field] = float(_val)
     print(f"reward override: {_term}.{_field} = {float(_val)}")
 
+if args.clip_length is not None:
+    env_cfg.clip_length = args.clip_length
+    print(f"clip_length: first {args.clip_length} frames of every clip")
 if args.xml_path is not None:
     env_cfg.walker_xml_path = epath.Path(args.xml_path)
 if args.data_path is not None:
@@ -533,20 +544,21 @@ if args.episode_length is not None:
 # rather than trusted, since --ctrl-dt and --mocap-hz make it easy to move one
 # without the other.
 _frames_per_step = env_cfg.ctrl_dt * env_cfg.mocap_hz
-_required_ep_len = _NATIVE_N_FRAMES_V25 / _frames_per_step
+_n_clip_frames = args.clip_length if args.clip_length is not None else _NATIVE_N_FRAMES_V25
+_required_ep_len = _n_clip_frames / _frames_per_step
 if abs(_required_ep_len - ppo_params.episode_length) > 0.5:
     raise SystemExit(
         f"episode_length {ppo_params.episode_length} does not span the clip at "
         f"ctrl_dt={env_cfg.ctrl_dt} x mocap_hz={env_cfg.mocap_hz} "
         f"({_frames_per_step:g} frames/step). "
-        f"{_NATIVE_N_FRAMES_V25} frames needs episode_length "
+        f"{_n_clip_frames} frames needs episode_length "
         f"{_required_ep_len:g}. Pass --episode-length {int(round(_required_ep_len))}, "
         "or move ctrl_dt and mocap_hz together so their product is unchanged."
     )
 print(f"reference clock: mocap_hz={env_cfg.mocap_hz} x ctrl_dt={env_cfg.ctrl_dt} "
       f"= {_frames_per_step:g} frames/step -> episode_length "
-      f"{ppo_params.episode_length} spans {_NATIVE_N_FRAMES_V25} frames "
-      f"= {_NATIVE_N_FRAMES_V25 / env_cfg.mocap_hz * 1000:.0f} ms of real time")
+      f"{ppo_params.episode_length} spans {_n_clip_frames} frames "
+      f"= {_n_clip_frames / env_cfg.mocap_hz * 1000:.0f} ms of real time")
 if args.num_envs is not None:
     ppo_params.num_envs = args.num_envs
 if args.num_timesteps is not None:
