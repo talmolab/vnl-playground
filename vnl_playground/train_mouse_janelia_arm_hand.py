@@ -168,6 +168,16 @@ def parse_args():
     )
     p.add_argument("--njmax", type=int, default=None, help="Override cfg.njmax (per world).")
     p.add_argument(
+        "--walker-no-joystick", action="store_true",
+        help="The walker passed with --xml-path has no joystick (mouse-full-body's s26a: "
+             "s26 without the joystick bodies and slides). Sets the three joystick-specific "
+             "config fields as the s26a spinal-network trainings did: root_bodies "
+             "('Armature',), contact_preset 'shipped' unless --contact-preset is given "
+             "('harder' hardens hand-joystick contact and raises without the slide joints), "
+             "joystick_qpos_idx []. Pair with --drop-reward joystick_pos and "
+             "--drop-reward joystick_contact."
+    )
+    p.add_argument(
         "--clip-length", type=int, default=None,
         help="Use only the first N frames of every reference clip (cfg.clip_length; "
              "default: the clips' native length). The episode-length check below then "
@@ -448,6 +458,13 @@ for _ov in args.reward_override:
     env_cfg.reward_terms[_term][_field] = float(_val)
     print(f"reward override: {_term}.{_field} = {float(_val)}")
 
+if args.walker_no_joystick:
+    env_cfg.root_bodies = ("Armature",)
+    env_cfg.joystick_qpos_idx = []
+    if args.contact_preset is None:
+        env_cfg.contact_preset = "shipped"
+    print(f"walker without joystick: root_bodies {tuple(env_cfg.root_bodies)}, "
+          f"contact_preset {env_cfg.contact_preset}, joystick_qpos_idx []")
 if args.clip_length is not None:
     env_cfg.clip_length = args.clip_length
     print(f"clip_length: first {args.clip_length} frames of every clip")
