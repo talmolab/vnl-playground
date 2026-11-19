@@ -65,6 +65,9 @@ _RENDER_FALLOFF_SIGMAS = 2.0
 # MuJoCo's 0.01 default puts it 0.4 mm out here -- exactly where the zoomed worm cameras
 # sit, so the floor and the near half of every marker get sliced away.
 _RENDER_ZNEAR_FRACTION = 1e-4
+# Floor on the start error in the normalized error-reduction metric, for the rare
+# episode that spawns on the isotherm (`min_start_error_eps` normally prevents it).
+_START_ERR_FLOOR = 1e-3
 
 # Marker sites dotting the plate edge in the rendered model: spacing in WORM LENGTHS,
 # radius as a fraction of that spacing, site group, and a cap (which thins the spacing
@@ -231,6 +234,12 @@ def default_config() -> config_dict.ConfigDict:
         #   success/reached_setpoint -> 1/0 per episode: ever held it `hold_steps`
         #   success/in_band          -> steps spent in the band
         #   success/in_band/per_step -> fraction of the episode spent in the band
+        # Progress is also logged config-free as `error_reduction/*` (see `_is_done`):
+        #   error_reduction/net                 -> err_start - err_final, in degrees
+        #   error_reduction/net/per_step        -> mean per-step drop in error
+        #   error_reduction/normalized          -> the same over err_start: 0 = no
+        #                                          reduction, 1 = sitting on the setpoint
+        #   error_reduction/normalized/per_step -> mean per-step normalized drop
         success=dict(epsilon=0.5, hold_steps=20),
         # Observation realism, all off by default and independent: additive white noise,
         # pure transport delay in control steps (<= max_obs_delay), and a first-order
@@ -1056,6 +1065,17 @@ class Thermotaxis(celegans_base.CelegansEnv):
         read_idx = (info["hist_index"] - 1 - self._obs_delay - offsets) % self._buf_len
         return info["temp_history"][read_idx]
 
+    def _record_obs_temp(
+        self, data: mjx.Data, info: dict[str, Any], true_temp: jax.Array
+    ) -> None:
+        """Log the observed vs true sensor temperature (both setpoint-relative) in info.
+
+        ``obs_temp`` is exactly obs element 0 (after lag, delay and noise);
+        ``true_temp`` is the instantaneous field temperature at the sensor.
+        """
+        info["obs_temp"] = self._sense_temperature(data, info)[0] - info["setpoint"]
+        info["true_temp"] = true_temp - info["setpoint"]
+
     def _init_info(self, rng: jax.Array) -> dict[str, Any]:
         """Build the per-episode ``info`` dict (gradient, setpoint, start, buffers, rng).
 
@@ -1139,9 +1159,14 @@ class Thermotaxis(celegans_base.CelegansEnv):
             "noise_key": noise_key,  # refreshed each step
             # Ring buffer of past readings, shared by the obs delay and history.
             "temp_history": jp.zeros(self._buf_len, dtype=jp.float32),
+            # Observed vs true sensor temperature, for logging (see `_record_obs_temp`).
+            "obs_temp": jp.asarray(0.0, dtype=jp.float32),
+            "true_temp": jp.asarray(0.0, dtype=jp.float32),
             "hist_index": jp.asarray(0, dtype=jp.int32),
             "sensor_state": jp.asarray(0.0, dtype=jp.float32),  # RC-lag filtered temp
             "prev_err": jp.asarray(0.0, dtype=jp.float32),  # progress-reward baseline
+            # Error at the spawn, the reference for `error_reduction/normalized`.
+            "start_err": jp.asarray(0.0, dtype=jp.float32),
             # Per-episode normalizer for the progress potential (see _field_max_error).
             "max_err": jp.asarray(0.0, dtype=jp.float32),
             # Accumulated thermal dose, and the run of consecutive in-band steps.
@@ -1211,10 +1236,12 @@ class Thermotaxis(celegans_base.CelegansEnv):
         init_temp = self._temperature_at(self._sensor_xy(data), info)
         info["temp_history"] = jp.full_like(info["temp_history"], init_temp)
         info["sensor_state"] = init_temp
+        self._record_obs_temp(data, info, init_temp)
         # Potential normalizer, then the baseline error so the first-step progress reward
         # is exactly 0. Both at the reward point, matching what the terms measure.
         info["max_err"] = self._field_max_error(info)
         info["prev_err"] = self._temp_error(data, info)
+        info["start_err"] = info["prev_err"]
         # Seed the in-band counter and the boundary state from the spawn, so frame 0
         # reports where the worm actually is. Their latches are not seeded (see
         # `_init_info`), and this is moot under the default `min_start_error_eps`.
@@ -1268,6 +1295,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         idx = info["hist_index"]
         info["temp_history"] = info["temp_history"].at[idx].set(reading)
         info["hist_index"] = (idx + 1) % self._buf_len
+        self._record_obs_temp(data, info, true_temp)
 
         # Interoceptive state, updated before obs/terminations read it. The in-band run
         # resets to 0 the moment the body leaves, so `hold_steps` means *consecutive*.
@@ -1629,8 +1657,34 @@ class Thermotaxis(celegans_base.CelegansEnv):
             info["off_plate"], float
         )
         metrics["region/left_plate"] = jp.astype(info["just_left_plate"], float)
+        self._error_reduction_metrics(data, info, metrics)
 
         return done
+
+    def _error_reduction_metrics(
+        self, data: mjx.Data, info: Mapping[str, Any], metrics: dict
+    ) -> None:
+        """Log this step's drop in ``|T - setpoint|``, raw and as a fraction of the start.
+
+        Written from the ``_is_done`` hook so they exist under every reward config.
+        ``prev_err`` still holds the previous step's error here (``step`` advances it
+        after the reward), and equals the current error at reset, so the first value is
+        0. Under the eval wrapper's sum-over-episode aggregation the per-step drops
+        telescope:
+
+        - ``error_reduction/net``                 -> err_start - err_final (degrees)
+        - ``error_reduction/net/per_step``        -> mean drop per step
+        - ``error_reduction/normalized``          -> (err_start - err_final) / err_start:
+          0 is no net progress, 1 is ending exactly on the setpoint, negative is ending
+          farther away than it started
+        - ``error_reduction/normalized/per_step`` -> mean normalized drop per step
+        """
+        drop = info["prev_err"] - self._temp_error(data, info)
+        normalized = drop / jp.maximum(info["start_err"], _START_ERR_FLOOR)
+        metrics["error_reduction/net"] = metrics["error_reduction/net/per_step"] = drop
+        metrics["error_reduction/normalized"] = metrics[
+            "error_reduction/normalized/per_step"
+        ] = normalized
 
     @_registry.termination("reached_setpoint")
     def _reached_setpoint(self, data, info) -> bool:
