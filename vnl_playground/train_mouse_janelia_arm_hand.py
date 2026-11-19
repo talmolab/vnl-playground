@@ -170,6 +170,19 @@ def parse_args():
     )
     p.add_argument("--njmax", type=int, default=None, help="Override cfg.njmax (per world).")
     p.add_argument(
+        "--walker-mouse-arm", action="store_true",
+        help="The walker passed with --xml-path is the 4-joint, 9-muscle arm of Leonardis et al. "
+             "2025 (arXiv 2511.21848; akira_muscle.xml, = track-mjx mouse_arm.xml), trained on "
+             "that paper's own reference clips (MIMIC-MJX data/mouse_arm). Sets the fields that "
+             "name s26a's rig: root_bodies ('clavicle',) -- this model's top-level body and the "
+             "default in tasks/mouse/base.py -- tracked_bodies to the four arm bodies the clips "
+             "store that this model also has (humerus, ulna, radius, wrist_body; s26a's names do "
+             "not exist here), joystick_qpos_idx [], contact_preset off unless --contact-preset "
+             "is given (the presets harden a hand-joystick pair this model does not have; it "
+             "ships with the hand mesh as its only contact geom), and keep_clips_idx to every clip "
+             "found, since the v25 helper keeps only 126-frame clips and these hold 100."
+    )
+    p.add_argument(
         "--walker-no-joystick", action="store_true",
         help="The walker passed with --xml-path has no joystick (mouse-full-body's s26a: "
              "s26 without the joystick bodies and slides). Sets the three joystick-specific "
@@ -502,6 +515,20 @@ if args.xml_path is not None:
     env_cfg.walker_xml_path = epath.Path(args.xml_path)
 if args.data_path is not None:
     env_cfg.reference_data_path = args.data_path
+if args.walker_mouse_arm:
+    import glob as _glob
+    env_cfg.root_bodies = ("clavicle",)
+    env_cfg.joystick_qpos_idx = []
+    env_cfg.tracked_bodies = ["humerus", "ulna", "radius", "wrist_body"]
+    env_cfg.contact_preset = args.contact_preset
+    with env_cfg.unlocked():                  # the 4th joint: "elbow_joint" in the clips, "elbow" in this model
+        env_cfg.reference_joint_aliases = {"elbow_joint": "elbow"}
+    _clips = sorted(_glob.glob(os.path.join(str(env_cfg.reference_data_path), "**", "*_ik.h5"), recursive=True))
+    assert _clips, f"no clips under {env_cfg.reference_data_path}"
+    env_cfg.keep_clips_idx = list(range(len(_clips)))
+    print(f"mouse_arm walker: root_bodies {tuple(env_cfg.root_bodies)}, tracked_bodies "
+          f"{list(env_cfg.tracked_bodies)}, contact_preset {env_cfg.contact_preset}, "
+          f"joystick_qpos_idx [], keep_clips_idx = all {len(_clips)} clips")
 
 # Apply physics overrides from CLI
 if args.joint_damping is not None:
@@ -1009,6 +1036,22 @@ if __name__ == "__main__":
             for n in arm_hand_joystick_names
         ]
         arm_hand_joystick_ids = [i for i in arm_hand_joystick_ids if i >= 0]
+        if not arm_hand_joystick_ids:
+            # Another walker, whose bodies carry none of those names (the 4-joint arm of
+            # Leonardis et al. 2025, say): frame every body of the policy's walker that has
+            # mass, which for the s26a rig would be the same arm plus the fixed trunk.
+            arm_hand_joystick_ids = [
+                i
+                for i in range(render_mj_model.nbody)
+                if (mujoco.mj_id2name(render_mj_model, mujoco.mjtObj.mjOBJ_BODY, i) or "")
+                .endswith("-mouse")
+                and render_mj_model.body_mass[i] > 0
+            ]
+            print(
+                "render camera: none of the s26a body names are in this walker; framing its "
+                f"{len(arm_hand_joystick_ids)} bodies that have mass"
+            )
+        assert arm_hand_joystick_ids, "render camera: no body to frame"
         arm_hand_xpos = render_mj_data.xpos[arm_hand_joystick_ids]
         centroid = arm_hand_xpos.mean(axis=0)
         span = np.linalg.norm(arm_hand_xpos.max(axis=0) - arm_hand_xpos.min(axis=0))

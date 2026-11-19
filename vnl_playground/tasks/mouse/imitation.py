@@ -179,6 +179,13 @@ class MouseImitation(MouseBaseEnv):
         if ref_names is None:
             return
         ref_names = [str(n) for n in ref_names]
+        # One joint may carry two names: the clips of Leonardis et al. 2025 were fitted on
+        # akira_torque.xml, whose 4th joint is "elbow_joint", while akira_muscle.xml calls
+        # it "elbow". A rename has to be declared in the config and is never guessed, since
+        # the whole point of this check is that qpos is assigned positionally.
+        aliases = dict(getattr(self._config, "reference_joint_aliases", None) or {})
+        if aliases:
+            ref_names = [aliases.get(n, n) for n in ref_names]
 
         model = self._mj_model
         if model.nq != model.njnt:
@@ -207,6 +214,7 @@ class MouseImitation(MouseBaseEnv):
                 + "\n".join(diff[:10])
                 + (f"\n  ... and {len(diff) - 10} more" if len(diff) > 10 else "")
                 + f"\nreference: {ref_names}\nmodel:     {model_names}"
+                + (f"\naliases applied: {aliases}" if aliases else "")
             )
 
     def reset(
