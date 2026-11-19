@@ -4,7 +4,7 @@ These wrappers are generic and work with any MjxEnv-based environment,
 including rodent, fruitfly, and future organisms.
 """
 
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from mujoco import mjx
 from mujoco_playground._src import mjx_env
@@ -242,6 +242,14 @@ class HighLevelWrapper(wrapper.Wrapper):
         value_obs_key: Top-level obs key for the value/critic (default: 'state').
         highlvl_obs_key: Key for high-level policy observations (default: 'task_obs').
         lowlvl_obs_key: Key for decoder observations (default: 'proprioception').
+        latent_scale: Multiplier applied to the high-level action before it reaches
+            the decoder, a scalar or one value per latent dim. Lets a bounded policy
+            head (e.g. brax's tanh_normal, which emits [-1, 1]) span the latent range
+            the decoder was trained on; the policy itself never sees it. 1.0 = off.
+
+    Each step also records what crossed the decoder in ``state.info``: ``latent``
+    (the policy output as emitted), ``latent_scaled`` (after ``latent_scale``, what
+    the decoder received) and ``ctrl`` (what it produced). Reset zeros them.
     """
 
     def __init__(
@@ -253,10 +261,19 @@ class HighLevelWrapper(wrapper.Wrapper):
         value_obs_key: str = "state",
         highlvl_obs_key: str = "task_obs",
         lowlvl_obs_key: str = "proprioception",
+        latent_scale: float | Sequence[float] = 1.0,
     ):
         super().__init__(env)
         self._decoder_inference_fn = decoder_inference_fn
         self._latent_size = latent_size
+        self._latent_scale = jp.asarray(latent_scale, dtype=jp.float32)
+        if self._latent_scale.ndim > 1 or (
+            self._latent_scale.ndim == 1 and self._latent_scale.shape[0] != latent_size
+        ):
+            raise ValueError(
+                f"latent_scale must be a scalar or have {latent_size} entries, got "
+                f"shape {self._latent_scale.shape}."
+            )
         self._policy_obs_key = policy_obs_key
         self._value_obs_key = value_obs_key
         self._highlvl_obs_key = highlvl_obs_key
@@ -310,6 +327,9 @@ class HighLevelWrapper(wrapper.Wrapper):
     ) -> wrapper.mjx_env.State:
         state = self.env.reset(rng, **kwargs)
         state.info["decoder_extras"] = self._dummy_decoder_extras
+        state.info["latent"] = jp.zeros(self._latent_size, dtype=jp.float32)
+        state.info["latent_scaled"] = jp.zeros(self._latent_size, dtype=jp.float32)
+        state.info["ctrl"] = jp.zeros(self.env.action_size, dtype=jp.float32)
         return self._process_state(state)
 
     def step(self, state: mjx_env.State, action: jax.Array) -> mjx_env.State:
@@ -318,11 +338,15 @@ class HighLevelWrapper(wrapper.Wrapper):
                 state.info["_full_obs"][self._policy_obs_key][self._lowlvl_obs_key]
             )[0]
         )
+        latent_scaled = action * self._latent_scale
         ctrl, extras = self._decoder_inference_fn(
-            jp.concatenate([action, decoder_obs], axis=-1)
+            jp.concatenate([latent_scaled, decoder_obs], axis=-1)
         )
         next_state = self.env.step(state, ctrl)
         next_state.info["decoder_extras"] = extras
+        next_state.info["latent"] = action
+        next_state.info["latent_scaled"] = latent_scaled
+        next_state.info["ctrl"] = ctrl
         return self._process_state(next_state)
 
     @property
