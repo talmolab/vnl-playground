@@ -357,6 +357,20 @@ def parse_args():
              "from above. The old default -45, with azimuth 90, looks down onto the back of a "
              "re-posed (crouched) trunk such as s23's.",
     )
+    p.add_argument(
+        "--video-slowdown", type=float, default=1.0,
+        help="Eval-video playback, in multiples of real time. Default 1: one frame per control "
+             "step at 1 / ctrl_dt frames per second (400 at the reach task's 2.5 ms, so a 0.3 s "
+             "reach is a 0.3 s video). 10 writes the same frames at a tenth of that rate.",
+    )
+    p.add_argument(
+        "--render-fit-clip", action="store_true",
+        help="Eval-video free camera: look at the centre of the box that holds the arm (scapula "
+             "to the fingers) over every reference frame of the eval clip, from 1.5 box "
+             "diagonals away. Default: the mean position of the arm, hand and joystick bodies "
+             "at the start posture, which the hand's many bodies pull towards the paw, so a "
+             "movement of the whole arm leaves the frame.",
+    )
 
     # Physics overrides
     p.add_argument("--joint-damping", type=float, default=None, help="Override dof_damping[:] (default: XML value)")
@@ -1060,6 +1074,32 @@ if __name__ == "__main__":
         render_cam.type = mujoco.mjtCamera.mjCAMERA_FREE
         render_cam.lookat[:] = centroid
         render_cam.distance = span * 2.2
+        if args.render_fit_clip:
+            # the box that holds the arm over the eval clip's whole reference movement (the eval
+            # rollout always starts from start_state, so it is always this clip)
+            _nq = render_mj_model.nq // 2
+            _clip0 = int(start_state.info["reference_clip"])
+            _qref = np.array(eval_env.env.reference_clips.qpos[_clip0])
+            _qref = _qref[: (env_cfg.clip_length or len(_qref))]
+            _fit_ids = [
+                i for i in range(render_mj_model.nbody)
+                if (_n := mujoco.mj_id2name(render_mj_model, mujoco.mjtObj.mjOBJ_BODY, i) or "")
+                .endswith("-mouse")
+                and _n.startswith(("scapula", "humerus", "ulna", "radius", "N_L_C",
+                                   "Metacarpal_hand", "Phalanx_hand", "wrist_body"))
+            ]
+            assert _fit_ids, "--render-fit-clip: no arm body to frame"
+            _pts = []
+            for _q in _qref:
+                render_mj_data.qpos[:_nq] = _q
+                mujoco.mj_forward(render_mj_model, render_mj_data)
+                _pts.append(render_mj_data.xpos[_fit_ids].copy())
+            _pts = np.concatenate(_pts)
+            _lo, _hi = _pts.min(axis=0), _pts.max(axis=0)
+            render_cam.lookat[:] = 0.5 * (_lo + _hi)
+            render_cam.distance = 1.5 * np.linalg.norm(_hi - _lo)
+            print(f"render camera: fitted to the arm over the {len(_qref)} reference frames of "
+                  f"clip {_clip0}, distance {render_cam.distance:.4f} m")
         # Side view of the right arm by default (--render-azimuth 0, --render-elevation -15;
         # checked on the v26-anchor walker and on s23, 2026-10-12). The old view
         # (azimuth 90, elevation -45: from the snout side, from above, chosen to show real vs
@@ -1097,7 +1137,7 @@ if __name__ == "__main__":
         # every state, so playback duration equals real simulated time with
         # no rounding drift (e.g. a subsample-to-30fps stride would round
         # 1/30/ctrl_dt to the nearest integer and drift off real time).
-        video_fps = round(1.0 / env_cfg.ctrl_dt)
+        video_fps = round(1.0 / env_cfg.ctrl_dt / args.video_slowdown)   # --video-slowdown: default 1
         video_path = f"{ckpt_path}/{current_step}.mp4"
         with imageio.get_writer(video_path, fps=video_fps) as video:
             for s in rollout:
