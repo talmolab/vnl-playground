@@ -5,9 +5,11 @@ A thermal gradient (see :mod:`vnl_playground.tasks.celegans.gradients`) is laid 
 on a much larger table. The worm senses the local temperature and must reach the
 ``setpoint`` isotherm (biologically, its preferred cultivation temperature).
 
-The plate is configured by its physics alone (temperature range, extent, shape, source)
-and the setpoint belongs to the worm, so the goal is *derived*: the level set
-``T = setpoint``, an isotherm line on a linear plate and a ring on a gaussian one.
+The plate is configured by its physics alone (base temperature, slope, extent, shape,
+sources) and the setpoint belongs to the worm, so the goal is *derived*: the level set
+``T = setpoint``, an isotherm line on a linear plate and rings around gaussian sources.
+The field may carry smooth noise and may diffuse over the episode (``field_noise``,
+``field_dynamics``).
 
 Nothing geometric terminates -- ``nan`` is the only default termination, so runs end on
 the harness's ``episode_length``. Off the plate the field is neither cut off nor held
@@ -44,7 +46,13 @@ from mujoco_playground._src import mjx_env
 
 from vnl_playground.tasks.celegans import base as celegans_base
 from vnl_playground.tasks.celegans import consts
-from vnl_playground.tasks.celegans.gradients import Gradient
+from vnl_playground.tasks.celegans.gradients import (
+    SOURCE_PARAMS,
+    FieldNoise,
+    Gradient,
+    make_field_dynamics,
+    plate_axes,
+)
 from vnl_playground.tasks.reward_registry import RewardRegistry
 from vnl_playground.tasks.utils import (
     resolve_interval,
@@ -95,14 +103,20 @@ _START_CANDIDATES = 16
 # `gradient_type` is absent: a discrete choice, drawn separately.
 _GRADIENT_PARAMS = (
     "min_temp",
-    "max_temp",
+    "temp_slope",
     "arena_lx",
     "arena_ly",
     "grad_rot",
-    "source_x",
-    "source_y",
-    "source_sigma",
 )
+
+# Per-episode field-noise intervals (`field_noise.*`); n_features is static.
+_NOISE_PARAMS = ("std", "length_scale", "tau")
+
+# Plate grid used at reset to measure the field's range (ambient, max error, checks).
+_RANGE_GRID = 33
+
+# Episodes drawn by the constructor's setpoint-reachability check.
+_REACH_SAMPLES = 1024
 
 # Knobs of the field OUTSIDE the plate. Not part of `_GRADIENT_PARAMS`: the falloff is
 # the same for every shape and is applied by `_field_temp`, which is what keeps
@@ -148,10 +162,10 @@ def default_config() -> config_dict.ConfigDict:
         # Field shape(s) an episode may draw: "linear", a comma-separated
         # "linear,gaussian" to pick per episode, or "random" for every type.
         gradient_type="linear",
-        # Plate temperature range in degrees, and the only control on steepness (2.5 C/cm
-        # at the defaults). Randomizing it randomizes steepness without moving the goal.
+        # Plate base temperature (linear: its minimum; gaussian: the background) and the
+        # linear slope in C/cm. The max is derived: min + 2 * slope * reach along g.
         min_temp={"low": 15.0, "high": 15.0},
-        max_temp={"low": 25.0, "high": 25.0},
+        temp_slope={"low": 2.5, "high": 2.5},
         # Half-extents of the thermal region, in cm: a genuine per-episode plate size
         # (stored in `info["region"]`), not just a slope knob. Only the RENDERED floor
         # and the model geometry use the static upper bound, being built once.
@@ -189,24 +203,52 @@ def default_config() -> config_dict.ConfigDict:
         # slope is 0 at the edge, peaks at d = sigma (3 C/cm off the cold edge on the
         # defaults, 9 off the hot one) and is dead by 3 sigma.
         outside_sigma={"low": 1.0, "high": 1.0},
-        # Ambient as a drop below min_temp, in plate spans, evaluated per episode. Must
-        # be > 0, or the outside sits at the cold edge's own temperature -- the flat dead
-        # zone this falloff exists to remove. 0.5 puts ambient at 10 C here, so an escaped
-        # worm's error saturates at 12.5 C and `T - setpoint` spans ~[-12.5, +2.5].
+        # Ambient as a drop below the plate's measured minimum, in measured plate spans,
+        # per episode. Must be > 0, or the outside sits at the cold edge's own
+        # temperature -- the flat dead zone this falloff exists to remove. 0.5 puts
+        # ambient at 10 C here, so `T - setpoint` spans ~[-12.5, +2.5].
         ambient_drop={"low": 0.5, "high": 0.5},
         # Gradient direction in RADIANS off +x -- `linear` only, and the strongest search
-        # axis: fixed, "up-gradient" is always world +x, an answer the worm can memorize
-        # instead of reading the field. Needs no exp_scale retune, since the worm spawns
-        # where T = t_mid at every angle and `_build_linear` normalizes |g|.
+        # axis: fixed, "up-gradient" is always world +x, an answer the worm can memorize.
+        # |g| stays `temp_slope` at every angle, so on a square plate rotation moves the
+        # centre temperature (20 -> 22.07 C at 45 deg); the exp_scale auto-tune sees it.
         grad_rot={"low": 0.0, "high": 0.0},
-        # Heat-source location, RADIAL shapes only; `linear` ignores it.
-        source_x={"low": 0.0, "high": 0.0},
-        source_y={"low": 0.0, "high": 0.0},
-        # Radial falloff width in cm (gaussian only). Sets the ring geometry --
-        # r = source_sigma * sqrt(2 ln((max - min) / (setpoint - min))) -- so it must be a
-        # fraction of the plate for the ring to fit; near the plate size the field is
-        # nearly flat and the gradient unreadable.
-        source_sigma={"low": 1.0, "high": 1.0},
+        # Gaussian mixture, `gaussian` shape only: T = min_temp + sum_i A_i exp(-r_i^2 /
+        # 2 sigma_i^2). Each source draws its own x/y/sigma/amp; amp is signed (cold sinks
+        # allowed) and its peak slope is |amp| / (sigma sqrt(e)). One source puts the
+        # setpoint ring at r = sigma sqrt(2 ln(amp / (setpoint - min))).
+        gaussian=dict(
+            max_sources=1,  # static; sizes the param vector
+            n_sources={"low": 1, "high": 1},  # active per episode, ints in [1, max]
+            x={"low": 0.0, "high": 0.0},
+            y={"low": 0.0, "high": 0.0},
+            sigma={"low": 1.0, "high": 1.0},  # cm
+            amp={"low": 10.0, "high": 10.0},  # C above min_temp
+        ),
+        # Smooth spatial noise ON the plate (fades off it with the anomaly), independent
+        # of the per-step sensor `obs_noise_std`: a GP-like field of std C and
+        # correlation length cm, drawn once per episode. tau > 0 (s) drifts it with
+        # correlation exp(-t / tau), tau <= 0 freezes it; an interval straddling 0 mixes
+        # frozen and drifting episodes. Under diffusion the drift is a heat source.
+        field_noise=dict(
+            std={"low": 0.0, "high": 0.0},
+            length_scale={"low": 0.5, "high": 0.5},
+            tau={"low": 0.0, "high": 0.0},
+            n_features=64,  # random Fourier features
+        ),
+        # "static": the field never changes (except drifting noise). "diffusing": it is
+        # rasterized onto an nx x ny plate grid and follows dT/dt = alpha lap(T) at
+        # sim_dt. bc "neumann" insulates the edges (relaxes to the mean); "dirichlet"
+        # holds them at their initial values (a linear plate then never changes). The
+        # off-plate falloff follows the evolving edge. A changing field also moves the
+        # `progress` potential without the worm moving.
+        field_dynamics=dict(
+            mode="static",
+            alpha=1.4e-3,  # cm^2/s, ~agar; stability limit ~0.1 on the default grid
+            nx=64,
+            ny=64,
+            bc="neumann",
+        ),
         # ------------------------------------------------------- sensing and scoring
         # Thermosensory body: C. elegans senses temperature at the head, not the root.
         sensor_body="torso1_body",
@@ -381,6 +423,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 "the cold edge's own temperature -- a worm leaving on the cold side "
                 "sees a flat field and has no gradient to navigate back with."
             )
+        self._resolve_field_config()
 
         # ConfigDict annoyingly sorts dictionary by keys
         friction = [
@@ -723,14 +766,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
             axis=-1,
         )
         xy = infos["start_xy"] + rotated
-        temps = jax.vmap(self._field_temp)(
-            infos["shape_id"],
-            infos["temp_field"],
-            infos["region"],
-            infos["ambient_temp"],
-            infos["outside_sigma"],
-            xy,
-        )
+        temps = jax.vmap(self._temperature_at)(xy, infos)
         return np.asarray(jp.abs(temps - infos["setpoint"]))
 
     @staticmethod
@@ -794,6 +830,51 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 "setpoint apart."
             )
 
+    def _resolve_field_config(self) -> None:
+        """Resolve gaussian sources, field noise and dynamics; build ``self._field``."""
+        g = self._config.gaussian
+        self._max_sources = int(g.max_sources)
+        n_lo, n_hi = resolve_interval(g.n_sources, "gaussian.n_sources")
+        self._n_sources = (int(n_lo), int(n_hi))
+        if not 1 <= self._n_sources[0] <= self._n_sources[1] <= self._max_sources:
+            raise ValueError(
+                f"gaussian.n_sources={list(self._n_sources)} must lie in "
+                f"[1, max_sources={self._max_sources}]."
+            )
+        self._sources = {
+            name: resolve_interval(g[name], f"gaussian.{name}")
+            for name in SOURCE_PARAMS
+        }
+        if self._sources["sigma"][0] <= 0.0:
+            raise ValueError("gaussian.sigma must be > 0.")
+
+        fn = self._config.field_noise
+        self._noise = {
+            name: resolve_interval(fn[name], f"field_noise.{name}")
+            for name in _NOISE_PARAMS
+        }
+        self._noise_on = self._noise["std"][1] > 0.0
+        self._n_features = int(fn.n_features)
+        if self._noise_on and self._noise["length_scale"][0] <= 0.0:
+            raise ValueError("field_noise.length_scale must be > 0.")
+
+        self._field = make_field_dynamics(
+            self._config.field_dynamics,
+            sim_dt=float(self.sim_dt),
+            ctrl_dt=float(self.ctrl_dt),
+            min_region=self._min_region_extent(),
+            noise_on=self._noise_on,
+            drifting=self._noise["tau"][1] > 0.0,
+        )
+        self._drift_margin = (
+            3.0 * self._noise["std"][1] if self._field.drifting else 0.0
+        )
+
+    @property
+    def _field_is_dynamic(self) -> bool:
+        """True if the field changes within an episode (diffusion or drifting noise)."""
+        return self._field.drifting or self._config.field_dynamics.mode != "static"
+
     # ----------------------------------------------------------------- helpers
     def _grad_interval(self, name: str) -> tuple:
         """``(low, high)`` for one plate parameter, resolved once in ``__init__``."""
@@ -840,48 +921,42 @@ class Thermotaxis(celegans_base.CelegansEnv):
         """SMALLEST half-extents the config can draw, for every-episode checks."""
         return self._grad_interval("arena_lx")[0], self._grad_interval("arena_ly")[0]
 
-    def _plate_temp_range(self) -> tuple:
-        """``(min_lo, min_hi, max_lo, max_hi)``: the drawable ends of the plate's range.
-
-        A config spans ``[min_lo, max_hi]`` at its most generous and ``[min_hi, max_lo]``
-        on its narrowest plate. The extent does not appear: randomizing it changes
-        steepness, never the range covered, so reachability is these four numbers alone.
-        """
-        return self._grad_interval("min_temp") + self._grad_interval("max_temp")
-
     def _check_setpoint_reachable(self) -> None:
-        """Check the setpoint interval against the plate temperatures the config draws.
+        """Check the setpoint against the plate ranges the config actually draws.
 
-        A setpoint outside ``[min_temp, max_temp]`` has no level set on the plate, so the
-        error saturates at the edge and the episode is unsolvable. Raises when that holds
-        for every drawable plate; warns when it holds only for some (a legitimate
-        curriculum, just rarely what was meant).
+        Measured over :data:`_REACH_SAMPLES` episodes of :meth:`_init_info`, so it covers
+        derived maxima, mixtures and noise alike. A setpoint outside an episode's plate
+        range has no level set there and is unsolvable: raises if that holds for every
+        draw, warns if only for some.
         """
-        min_lo, min_hi, max_lo, max_hi = self._plate_temp_range()
-        s_lo, s_hi = self._setpoint
-        if s_lo < min_lo or s_hi > max_hi:
+        infos = jax.vmap(self._init_info)(
+            jax.random.split(jax.random.PRNGKey(1), _REACH_SAMPLES)
+        )
+        lo, hi = np.asarray(infos["plate_range"]).T
+        s = np.asarray(infos["setpoint"])
+        off = (s < lo) | (s > hi)
+        span = (
+            f"plate ranges drawn: min in [{lo.min():.2f}, {lo.max():.2f}], "
+            f"max in [{hi.min():.2f}, {hi.max():.2f}] C"
+        )
+        if off.all():
             raise ValueError(
-                f"setpoint=[{s_lo}, {s_hi}] falls outside every plate this config can "
-                f"draw (temperatures reach [{min_lo}, {max_hi}]); require "
-                f"min_temp.low <= setpoint.low <= setpoint.high <= max_temp.high."
+                f"setpoint={list(self._setpoint)} is off-plate in every sampled "
+                f"episode ({span}); no episode has a target level set."
             )
-        if s_lo < min_hi or s_hi > max_lo:
+        if off.any():
             warnings.warn(
-                f"setpoint=[{s_lo}, {s_hi}] leaves the narrowest plate this config can "
-                f"draw ([{min_hi}, {max_lo}]); those episodes have no target level set "
-                "on the plate and are unsolvable."
+                f"setpoint={list(self._setpoint)} is off-plate in {off.mean():.1%} of "
+                f"sampled episodes ({span}); those are unsolvable."
             )
-        if min_hi >= max_lo:
-            warnings.warn(
-                f"min_temp (up to {min_hi}) can meet or exceed max_temp (down to "
-                f"{max_lo}); such draws give a flat or inverted gradient."
-            )
-        if "gaussian" in self._shape_candidates and s_lo <= min_hi:
-            warnings.warn(
-                f"setpoint=[{s_lo}, {s_hi}] reaches min_temp (up to {min_hi}) on a "
-                "gaussian plate, whose iso-setpoint ring diverges there; keep the "
-                "setpoint strictly above min_temp."
-            )
+        if (hi - lo < 1e-3).any():
+            warnings.warn("Some drawn plates are flat (range < 1e-3 C).")
+
+    def _field_is_deterministic(self) -> bool:
+        """True if every plate draw is the same (noise aside)."""
+        intervals = [self._setpoint, self._n_sources, *self._grad.values()]
+        intervals += list(self._sources.values())
+        return len(self._shape_candidates) == 1 and all(lo == hi for lo, hi in intervals)
 
     def _static_target_xy(self) -> np.ndarray | None:
         """The target point for this config, or ``None`` if it varies per episode.
@@ -889,28 +964,26 @@ class Thermotaxis(celegans_base.CelegansEnv):
         Constructor readout only -- the environment never needs a goal *point*, just the
         temperature error.
         """
-        if self._setpoint[0] != self._setpoint[1]:
+        if not self._field_is_deterministic():
             return None
-        if len(self._shape_candidates) != 1:
-            return None
-        if any(low != high for low, high in self._grad.values()):
-            return None
-        shape_id = Gradient.sample_shape_id(self._shape_candidates, jax.random.key(0))
-        params = Gradient.make_gradient(
-            shape_id, **{name: jp.float32(low) for name, (low, _) in self._grad.items()}
-        )
+        info = self._init_info(jax.random.PRNGKey(0))
         return np.asarray(
-            Gradient.setpoint_xy(shape_id, params, jp.asarray(self._setpoint[0]))
+            Gradient.setpoint_xy(
+                info["shape_id"], info["temp_field"], info["setpoint"], info["region"]
+            )
         )
 
     def _episode_target_xy(self, info: Mapping[str, Any]) -> tuple:
         """``(x, y)`` marker for one episode's goal, as plain floats (rendering only).
 
-        Only a marker: the goal is the whole level set, which
-        :meth:`plot_trajectory` draws as a contour alongside it.
+        Located on the noiseless initial shape; the goal is the whole level set, which
+        :meth:`plot_trajectory` draws as a contour.
         """
         xy = Gradient.setpoint_xy(
-            info["shape_id"], jp.asarray(info["temp_field"]), info["setpoint"]
+            info["shape_id"],
+            jp.asarray(info["temp_field"]),
+            info["setpoint"],
+            jp.asarray(info["region"]),
         )
         xy = np.asarray(xy, dtype=np.float32)
         return float(xy[0]), float(xy[1])
@@ -959,10 +1032,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
         """
         return jp.clip(xy, -info["region"], info["region"])
 
-    @staticmethod
     def _field_temp(
-        shape_id: jp.ndarray,
-        params: jp.ndarray,
+        self,
+        field: Mapping[str, Any],
         region: jp.ndarray,
         ambient: jp.ndarray,
         sigma: jp.ndarray,
@@ -973,36 +1045,37 @@ class Thermotaxis(celegans_base.CelegansEnv):
             d     = distance from xy to the plate rectangle  (0 inside it)
             T(xy) = ambient + (T_plate(proj(xy)) - ambient) * exp(-d^2 / (2 sigma^2))
 
-        Left alone an unbounded shape like ``linear`` would ramp on forever over the
-        infinite arena plane; fading the plate's anomaly instead buys three things. The
-        gradient outside points home from every direction, so leaving is recoverable. No
-        escape direction is preferred, since the decay sees ``xy`` only through ``d``.
-        And the plate still spans exactly ``[min_temp, max_temp]``, because the value
-        faded is the one on the *edge* -- fading the unclamped shape would be smooth
-        across the boundary but would overshoot ``max_temp`` just past the hot edge.
+        ``T_plate`` is the current state of ``self._field`` (static or diffusing, noise
+        included). Fading the plate's *edge* value means the gradient outside points
+        home from every direction while the plate keeps its own range exactly.
 
         Split out from :meth:`_temperature_at` so ``_init_info`` -- which runs before
-        there is an ``info`` to read -- shares this one definition.
-
-        ``region`` must be this episode's, not the static bound: fading a randomized
-        plate from its largest drawable size would let a small, steep draw ramp past its
-        own temperature range in the gap.
+        there is an ``info`` to read -- shares this one definition. ``region`` must be
+        this episode's, not the static bound.
         """
         proj = jp.clip(xy, -region, region)
-        edge_temp = Gradient.evaluate(shape_id, params, proj)
+        edge_temp = self._field.evaluate(field, proj)
         d2 = jp.sum(jp.square(xy - proj))
         return ambient + (edge_temp - ambient) * jp.exp(-d2 / (2.0 * sigma**2))
 
     def _temperature_at(self, xy: jp.ndarray, info: Mapping[str, Any]) -> jp.ndarray:
         """This episode's :meth:`_field_temp` at the continuous position ``xy``."""
         return self._field_temp(
-            info["shape_id"],
-            info["temp_field"],
+            info["field"],
             info["region"],
             info["ambient_temp"],
             info["outside_sigma"],
             xy,
         )
+
+    def _plate_range(self, field: Mapping[str, Any], region: jp.ndarray) -> jp.ndarray:
+        """``(min, max)`` of the plate field, measured on a ``_RANGE_GRID`` node grid."""
+        xs, ys = plate_axes(region, _RANGE_GRID, _RANGE_GRID)
+        gx, gy = jp.meshgrid(xs, ys)
+        temps = jax.vmap(lambda p: self._field.evaluate(field, p))(
+            jp.stack([gx.ravel(), gy.ravel()], axis=-1)
+        )
+        return jp.stack([jp.min(temps), jp.max(temps)])
 
     def _temp_error(self, data: mjx.Data, info: Mapping[str, Any]) -> jp.ndarray:
         """Absolute temperature error ``|T(body) - setpoint|`` at the reward point."""
@@ -1012,29 +1085,17 @@ class Thermotaxis(celegans_base.CelegansEnv):
     def _field_max_error(self, info: Mapping[str, Any]) -> jp.ndarray:
         """Largest ``|T - setpoint|`` reachable anywhere, for this episode's field.
 
-        On the plate every implemented shape is extremal at a region corner; off it the
-        field fades monotonically to ambient, adding one candidate -- the asymptote
-        ``|ambient - setpoint|``, where an escaped worm's error saturates. The max of the
-        two bounds the error over the whole plane, keeping the ``progress`` potential in
-        [0, 1] without its clip binding.
-
-        With a positive ``ambient_drop`` the asymptote always wins, so ``progress``
-        normalizes against the escape error rather than the plate's own range (~2.3x
-        larger on the defaults); pin ``progress.max_err`` for the plate-only normalizer.
+        The plate's measured extremes (``plate_range``) and the off-plate asymptote
+        ``|ambient - setpoint|`` bound the error over the whole plane, keeping the
+        ``progress`` potential in [0, 1]. Diffusion cannot exceed the initial extremes
+        (maximum principle); drifting noise can, hence a 3-std margin. Pin
+        ``progress.max_err`` for a plate-only normalizer.
         """
-        lx, ly = info["region"][0], info["region"][1]
-        corners = jp.stack(
-            [
-                jp.stack([-lx, -ly]),
-                jp.stack([-lx, ly]),
-                jp.stack([lx, -ly]),
-                jp.stack([lx, ly]),
-            ]
-        )
-        temps = jax.vmap(lambda p: self._temperature_at(p, info))(corners)
-        return jp.maximum(
-            jp.max(jp.abs(temps - info["setpoint"])),
-            jp.abs(info["ambient_temp"] - info["setpoint"]),
+        s = info["setpoint"]
+        lo, hi = info["plate_range"][0], info["plate_range"][1]
+        return (
+            jp.max(jp.abs(jp.stack([lo - s, hi - s, info["ambient_temp"] - s])))
+            + self._drift_margin
         )
 
     def _thermal_stress(self, data: mjx.Data, info: Mapping[str, Any]) -> jp.ndarray:
@@ -1090,6 +1151,10 @@ class Thermotaxis(celegans_base.CelegansEnv):
         stream_key, start_key, rot_key = jax.random.split(stream_key, 3)
         stream_key, setpoint_key = jax.random.split(stream_key)
         stream_key, outside_key = jax.random.split(stream_key)
+        # Field keys fold in from the episode key so the streams above are unchanged.
+        source_key, noise_field_key, field_rng = jax.random.split(
+            jax.random.fold_in(rng, 1), 3
+        )
 
         # The plate: one key per parameter, so a deterministic one does not shift the
         # others' draws, plus one for the shape choice.
@@ -1099,18 +1164,34 @@ class Thermotaxis(celegans_base.CelegansEnv):
             for name, key in zip(_GRADIENT_PARAMS, grad_keys)
         }
         shape_id = Gradient.sample_shape_id(self._shape_candidates, grad_keys[-1])
-        params = Gradient.make_gradient(shape_id, **plate)
+        sources = self._sample_sources(source_key)
+        params = Gradient.make_gradient(shape_id, sources=sources, **plate)
         region = jp.stack([plate["arena_lx"], plate["arena_ly"]]).astype(jp.float32)
 
-        # `ambient_drop` is in plate spans, so ambient follows THIS episode's drawn
-        # range and a randomized min/max_temp keeps the same relative outside contrast.
+        noise_keys = jax.random.split(noise_field_key, len(_NOISE_PARAMS) + 1)
+        noise_draw = {
+            name: sample_interval(self._noise[name], key)
+            for name, key in zip(_NOISE_PARAMS, noise_keys)
+        }
+        noise = FieldNoise.sample(
+            noise_keys[-1],
+            noise_draw["std"],
+            jp.maximum(noise_draw["length_scale"], 1e-6),
+            self._n_features,
+            tau=noise_draw["tau"],
+        )
+        field = self._field.init(shape_id, params, noise, region)
+        plate_range = self._plate_range(field, region)
+
+        # `ambient_drop` is in measured plate spans, so ambient follows THIS episode's
+        # field and a randomized range keeps the same relative outside contrast.
         outside_keys = jax.random.split(outside_key, len(_OUTSIDE_PARAMS))
         outside = {
             name: sample_interval(self._outside[name], key)
             for name, key in zip(_OUTSIDE_PARAMS, outside_keys)
         }
-        ambient = plate["min_temp"] - outside["ambient_drop"] * (
-            plate["max_temp"] - plate["min_temp"]
+        ambient = plate_range[0] - outside["ambient_drop"] * (
+            plate_range[1] - plate_range[0]
         )
 
         setpoint = sample_interval(self._setpoint, setpoint_key)
@@ -1124,12 +1205,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
             errs = jp.abs(
                 jax.vmap(
                     lambda p: self._field_temp(
-                        shape_id,
-                        params,
-                        region,
-                        ambient,
-                        outside["outside_sigma"],
-                        p,
+                        field, region, ambient, outside["outside_sigma"], p
                     )
                 )(cands)
                 - setpoint
@@ -1146,8 +1222,11 @@ class Thermotaxis(celegans_base.CelegansEnv):
             "start_xy": start_xy,
             "start_rot": start_rot,
             "setpoint": setpoint,
-            "temp_field": params,
+            "temp_field": params,  # the noiseless initial shape
             "shape_id": shape_id,
+            "field": field,  # live field state, advanced by step()
+            "field_rng": field_rng,  # drift stream, separate from obs noise
+            "plate_range": plate_range,  # measured (min, max) of the initial field
             # This episode's plate half-extents (Lx, Ly), read by the falloff and the
             # potential's normalizer so both track a randomized extent.
             "region": region,
@@ -1206,6 +1285,22 @@ class Thermotaxis(celegans_base.CelegansEnv):
             "prev_action": self.null_action(),
             "action": self.null_action(),
         }
+
+    def _sample_sources(self, key: jax.Array) -> jp.ndarray:
+        """``(max_sources, 4)`` gaussian sources; rows past the drawn count get amp 0."""
+        n_key, *col_keys = jax.random.split(key, len(SOURCE_PARAMS) + 1)
+        k = self._max_sources
+        cols = [
+            jax.vmap(lambda kk, iv=self._sources[name]: sample_interval(iv, kk))(
+                jax.random.split(ck, k)
+            )
+            for name, ck in zip(SOURCE_PARAMS, col_keys)
+        ]
+        sources = jp.stack(cols, axis=1).astype(jp.float32)
+        n_lo, n_hi = self._n_sources
+        n = n_lo if n_lo == n_hi else jax.random.randint(n_key, (), n_lo, n_hi + 1)
+        active = jp.arange(k) < n
+        return sources.at[:, 3].multiply(active)
 
     def null_action(self) -> jp.ndarray:
         """Return zero action."""
@@ -1275,6 +1370,12 @@ class Thermotaxis(celegans_base.CelegansEnv):
         rng, noise_key = jax.random.split(info["rng"])
         info["rng"] = rng
         info["noise_key"] = noise_key
+
+        # The field advances by the same ctrl_dt as the physics, before it is sensed.
+        if self._field_is_dynamic:
+            field_rng, field_key = jax.random.split(info["field_rng"])
+            info["field_rng"] = field_rng
+            info["field"] = self._field.advance(info["field"], field_key)
 
         # RC lag toward the true head temperature, then push this step's reading into the
         # ring buffer. Noise is added on the way IN, so a sample is drawn once and then
@@ -2081,9 +2182,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
         cam_specs = list(camera) if isinstance(camera, (list, tuple)) else [camera]
         resolved_cams = [self._resolve_camera(c, arena_lx, arena_ly) for c in cam_specs]
 
-        def field_temp(xy: np.ndarray) -> float:
+        def field_temp(xy: np.ndarray, info: Mapping[str, Any]) -> float:
             """Sensed temperature (plate plus falloff, as the env reads it)."""
-            return float(self._temperature_at(jp.asarray(xy), info0))
+            return float(self._temperature_at(jp.asarray(xy), info))
 
         term_names = list(self.config.termination_criteria.keys())
         frames: list[np.ndarray] = []
@@ -2260,6 +2361,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         annotate: bool = True,
         fps: float | None = None,
         vid_path: str | None = None,
+        frame_indices: Sequence[int] | None = None,
     ) -> list[np.ndarray]:
         """Top-down matplotlib view of the worm's path over the thermal field (CPU only).
 
@@ -2276,6 +2378,8 @@ class Thermotaxis(celegans_base.CelegansEnv):
             annotate: Title each frame with step / T / reward / terminations.
             fps: Video frame rate (defaults to ``1 / ctrl_dt``).
             vid_path: If given, also write the frames to this path.
+            frame_indices: Draw only these steps (trail and cumulative reward still
+                use the whole trajectory); ``None`` draws every step.
 
         Returns:
             List of rendered RGB frames (HxWx3 uint8).
@@ -2305,11 +2409,13 @@ class Thermotaxis(celegans_base.CelegansEnv):
             np.linspace(-arena_lx, arena_lx, n),
             np.linspace(-arena_ly, arena_ly, n),
         )
-        field = np.asarray(
-            jax.vmap(lambda p: self._temperature_at(p, info0))(
-                jp.asarray(np.stack([cgx.ravel(), cgy.ravel()], axis=-1))
-            )
-        ).reshape(n, n)
+        cpts = jp.asarray(np.stack([cgx.ravel(), cgy.ravel()], axis=-1))
+        field_of = jax.jit(
+            lambda info: jax.vmap(lambda p: self._temperature_at(p, info))(cpts)
+        )
+        field = np.asarray(field_of(info0)).reshape(n, n)
+        # A diffusing / drifting field is redrawn per frame on frame 0's colour scale.
+        dynamic = self._field_is_dynamic
         # Colour-scale on the plate's own range (the contour still covers the full
         # field), so the falloff's cold tail saturates instead of squeezing the colorbar.
         on_plate = (np.abs(cgx) <= plate_lx) & (np.abs(cgy) <= plate_ly)
@@ -2334,8 +2440,13 @@ class Thermotaxis(celegans_base.CelegansEnv):
         dpi = 100
         frames: list[np.ndarray] = []
         cumulative = 0.0
+        keep = None if frame_indices is None else set(int(k) for k in frame_indices)
         for i, state in enumerate(trajectory):
             cumulative += float(state.reward)
+            if keep is not None and i not in keep:
+                continue
+            if dynamic and i > 0:
+                field = np.asarray(field_of(state.info)).reshape(n, n)
             fig = plt.figure(figsize=(width / dpi, height / dpi), dpi=dpi)
             ax = fig.add_subplot(111)
             im = ax.imshow(
@@ -2439,3 +2550,29 @@ class Thermotaxis(celegans_base.CelegansEnv):
                     writer.append_data(frame)
 
         return frames
+
+    def rollout_visualizations(
+        self,
+        trajectory: Sequence[mjx_env.State],
+        max_frames: int = 100,
+        fps: float = 10.0,
+    ) -> dict[str, tuple[list[np.ndarray], float]]:
+        """Task-specific rollout plots for a trainer to log: ``{name: (frames, fps)}``.
+
+        A generic hook: trainers call it if the env has it, knowing nothing of the task.
+        A static field gets one still of the whole path (fps unused); a diffusing or
+        drifting field gets a video subsampled to at most ``max_frames``, last step
+        always included.
+        """
+        n = len(trajectory)
+        if n == 0:
+            return {}
+        if not self._field_is_dynamic:
+            still = self.plot_trajectory(trajectory, frame_indices=[n - 1])
+            return {"thermal_trajectory": (still, fps)}
+        stride = max(1, -(-n // max_frames))  # ceil(n / max_frames)
+        idx = list(range(0, n, stride))
+        if idx[-1] != n - 1:
+            idx.append(n - 1)
+        frames = self.plot_trajectory(trajectory, frame_indices=idx)
+        return {"thermal_trajectory": (frames, fps)}
