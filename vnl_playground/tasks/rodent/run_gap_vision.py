@@ -159,6 +159,11 @@ class RunGapVision(run_gap.RunGap):
                 # modification to preserve backward compatibility (nu=38,
                 # original camera names, old checkpoints still work).
                 if abs(offset - 0.2) > 1e-6:
+                    # Record pre-mount model dimensions for proprioception
+                    # masking, as on the actuable path.
+                    self._pre_eye_nu = self._mj_model.nu
+                    self._pre_eye_nq = self._mj_model.nq
+                    self._pre_eye_nv = self._mj_model.nv
                     self._configure_eye_cameras(offset)
 
     def _configure_eye_cameras(self, eye_angle_offset: float) -> None:
@@ -262,6 +267,7 @@ class RunGapVision(run_gap.RunGap):
 
         # Recompile
         self.compile(forced=True)
+        self._compute_eye_indices(joint_stem="yaw_fixed")
 
     @property
     def action_size(self) -> int:
@@ -269,11 +275,19 @@ class RunGapVision(run_gap.RunGap):
         return self._mj_model.nu - getattr(self, "_n_fixed_eye_actuators", 0)
 
     def step(self, state, action):
-        """Step with zero-padding for fixed eye servo actuators."""
-        if getattr(self, "_n_fixed_eye_actuators", 0) > 0:
-            # Pad action with zeros for the fixed eye servos (last 2 actuators)
-            action = jp.concatenate([action, jp.zeros(self._n_fixed_eye_actuators)])
-        return super().step(state, action)
+        """Step with zero-padding for fixed eye servo actuators.
+
+        The padding is internal to the physics step. ``info["action"]`` keeps
+        the policy's action, so the state has the same shapes as after
+        ``reset`` and ``prev_action`` holds only what the policy controls.
+        """
+        n_fixed = getattr(self, "_n_fixed_eye_actuators", 0)
+        if n_fixed == 0:
+            return super().step(state, action)
+        # The fixed eye servos are the last actuators; ctrl=0 holds the offset.
+        ctrl = jp.concatenate([action, jp.zeros(n_fixed, dtype=action.dtype)])
+        next_state = super().step(state, ctrl)
+        return next_state.replace(info={**next_state.info, "action": action})
 
     @property
     def n_eye_actuators(self) -> int:
@@ -363,8 +377,12 @@ class RunGapVision(run_gap.RunGap):
         self.compile(forced=True)
         self._compute_eye_indices()
 
-    def _compute_eye_indices(self) -> None:
+    def _compute_eye_indices(self, joint_stem: str = "yaw") -> None:
         """Pre-compute numpy index arrays for proprioception masking.
+
+        ``joint_stem`` names the eye joints, ``eye_{side}_{joint_stem}``:
+        ``"yaw"`` for the actuable eyes and ``"yaw_fixed"`` for the
+        servo-held mount.
 
         After eye joints/actuators are added, the model's qpos and qvel
         arrays grow. We need to identify which indices correspond to the
@@ -379,8 +397,9 @@ class RunGapVision(run_gap.RunGap):
         # Find eye joint IDs
         eye_joint_ids = []
         for side in ["left", "right"]:
-            jid = mj.mj_name2id(m, mj.mjtObj.mjOBJ_JOINT, f"eye_{side}_yaw{suffix}")
-            assert jid >= 0, f"Eye joint eye_{side}_yaw{suffix} not found"
+            joint_name = f"eye_{side}_{joint_stem}{suffix}"
+            jid = mj.mj_name2id(m, mj.mjtObj.mjOBJ_JOINT, joint_name)
+            assert jid >= 0, f"Eye joint {joint_name} not found"
             eye_joint_ids.append(jid)
 
         # Eye joint qpos and qvel/dof addresses
@@ -448,12 +467,14 @@ class RunGapVision(run_gap.RunGap):
         return self._vision_enabled
 
     def _get_proprioception(self, data, info, flatten=True):
-        """Get proprioception, excluding eye joint data when actuable_eyes=True.
+        """Get proprioception, excluding eye joint data when eye joints exist.
 
-        When actuable eyes are enabled, uses pre-computed index arrays to
+        When the eyes have joints (``actuable_eyes=True``, or the servo-held
+        mount built for ``eye_angle_offset != 0.2``), uses pre-computed index arrays to
         exclude eye joint angles, velocities, and actuator forces from the
         proprioception dict. This preserves the frozen prior decoder's
-        expected input size. Eye state is instead included in task_obs.
+        expected input size. On the actuable path, eye state is instead
+        included in task_obs.
 
         Args:
             data: The simulation data (mjx.Data).
@@ -463,7 +484,11 @@ class RunGapVision(run_gap.RunGap):
         Returns:
             Proprioception as an OrderedDict (if flatten=False) or flat array.
         """
-        if not self._config.get("actuable_eyes", False):
+        has_eye_joints = (
+            self._config.get("actuable_eyes", False)
+            or getattr(self, "_n_fixed_eye_actuators", 0) > 0
+        )
+        if not has_eye_joints:
             return super()._get_proprioception(data, info, flatten=flatten)
 
         # Use masked indices to exclude eye joint data

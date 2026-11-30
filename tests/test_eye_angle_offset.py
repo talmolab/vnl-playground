@@ -29,6 +29,8 @@ joint at its equilibrium (== the configured offset, since the servo's bias
 term is tuned so ``ctrl=0`` holds ``qpos=offset``) and read ``cam_xmat``.
 """
 
+import jax
+import jax.numpy as jp
 import mujoco
 import numpy as np
 import pytest
@@ -165,3 +167,40 @@ def test_action_size_invariant_across_offset_regimes():
 
     assert yawed.mj_model.nu == baseline.mj_model.nu + 2
     assert yawed.action_size == baseline.action_size
+
+
+def _state_shapes(env: run_gap_vision.RunGapVision):
+    """Shapes of the reset state and of the state after one step, traced
+    without running physics."""
+    reset = jax.eval_shape(env.reset, jax.random.PRNGKey(0))
+    action = jax.ShapeDtypeStruct((env.action_size,), jp.float32)
+    stepped = jax.eval_shape(env.step, reset, action)
+    return reset, stepped
+
+
+def test_step_keeps_reset_state_shapes_with_servo_mount():
+    """With the servo mount (``offset != 0.2``), ``step`` pads the control
+    with zeros for the two eye servos. The padding is internal: the state
+    after a step must have exactly the shapes of the reset state, or the env
+    cannot go through ``lax.scan`` or an auto-reset wrapper."""
+    reset, stepped = _state_shapes(_env(0.35))
+
+    assert stepped.info["action"].shape == reset.info["action"].shape
+    assert stepped.info["prev_action"].shape == reset.info["prev_action"].shape
+    assert jax.tree.map(lambda x: x.shape, stepped.obs) == jax.tree.map(
+        lambda x: x.shape, reset.obs
+    )
+
+
+def test_servo_mount_leaves_proprioception_size_unchanged():
+    """The servo-held eye joints are not part of the body the frozen decoder
+    was trained on: proprioception has the same size with and without the
+    mount, as it does on the ``actuable_eyes`` path."""
+    baseline_reset, baseline_stepped = _state_shapes(_env(0.2))
+    yawed_reset, yawed_stepped = _state_shapes(_env(0.35))
+
+    def proprio(state):
+        return jax.tree.map(lambda x: x.shape, state.obs["state"]["proprioception"])
+
+    assert proprio(yawed_reset) == proprio(baseline_reset)
+    assert proprio(yawed_stepped) == proprio(baseline_stepped)
