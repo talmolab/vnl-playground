@@ -316,7 +316,8 @@ def default_config() -> config_dict.ConfigDict:
                 #               weakest where a lost worm needs it most.
                 "mode": "linear",
                 "max_err": 0.0,  # 0 = auto (max reachable error, per episode)
-                "exp_scale": 2.5,  # only used by mode="gaussian"
+                # Only used by mode="gaussian"; <= 0 auto-tunes it as for `temperature`.
+                "exp_scale": -1.0,
             },
             # Graded cost for sitting outside the thermal tolerance band.
             "thermal_stress": {"weight": 0.0},
@@ -793,15 +794,27 @@ class Thermotaxis(celegans_base.CelegansEnv):
         return float(grid[int(np.argmax(captured.mean(axis=0)))])
 
     def _resolve_exp_scale(self) -> None:
-        """Replace ``reward_terms.temperature.exp_scale <= 0`` with a measured value.
+        """Replace every gaussian ``exp_scale <= 0`` with a measured value.
+
+        Covers ``temperature`` and ``progress`` in ``mode="gaussian"``. Both pay through
+        the same ``phi = exp(-(e/s)^2 / 2)``: one as a level, the other as its per-step
+        change ``~ phi'(e) * de``, so the slope that teaches is the same function of
+        ``e`` and one tuned width serves both. Errors are sampled once, only if needed.
 
         Resolved once here, not per reset: a per-episode width would make the same state
         worth different amounts in different episodes. The number is written back into
         the config, so a saved config reports what the run trained with -- which also
         makes it sticky, and re-tuning means putting the sentinel back.
         """
-        term = self._config.reward_terms.get("temperature", None)
-        if term is None or float(term.get("exp_scale", 1.0)) > 0.0:
+        terms = self._config.reward_terms
+        names = [
+            name
+            for name in ("temperature", "progress")
+            if name in terms
+            and float(terms[name].get("exp_scale", 1.0)) <= 0.0
+            and (name != "progress" or terms[name].get("mode", "linear") == "gaussian")
+        ]
+        if not names:
             return
         errors = self._sample_start_errors(_EXP_SCALE_SAMPLES)
         mean_err = float(np.mean(errors))
@@ -812,18 +825,20 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 "isotherm, so there is no approach to shape. Move init_x / setpoint "
                 "apart, or set exp_scale explicitly."
             )
-        term["exp_scale"] = self._slope_optimal_scale(errors)
+        scale = self._slope_optimal_scale(errors)
+        for name in names:
+            terms[name]["exp_scale"] = scale
         print(
-            f"Auto-tuned temperature.exp_scale = {term['exp_scale']:.3f} from a "
+            f"Auto-tuned exp_scale = {scale:.3f} for {', '.join(names)} from a "
             f"start error of {mean_err:.3f} +/- {float(np.std(errors)):.3f} C "
             f"(range {float(np.min(errors)):.3f}-{float(np.max(errors)):.3f}, "
             f"{_EXP_SCALE_SAMPLES} sampled episodes)."
         )
         # A width below the success band means the dense channel is ~flat everywhere the
         # worm still has work to do -- it only pays once the episode is already won.
-        if term["exp_scale"] < self._success_eps:
+        if scale < self._success_eps:
             warnings.warn(
-                f"Auto-tuned exp_scale ({term['exp_scale']:.3f}) is below the "
+                f"Auto-tuned exp_scale ({scale:.3f}) is below the "
                 f"reached_setpoint epsilon ({self._success_eps}), so the dense reward "
                 "is essentially flat outside the success band and guides nothing. The "
                 "start error is too small for shaping to matter -- move init_x / "
@@ -2257,7 +2272,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
             cumulative += float(state.reward)
 
             if annotate:
-                temp = field_temp(np.array([head_x, head_y]))
+                temp = field_temp(np.array([head_x, head_y]), state.info)
                 fired = [
                     n
                     for n in term_names
