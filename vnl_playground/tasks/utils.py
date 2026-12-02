@@ -87,6 +87,13 @@ def scale_spec(spec, scale, root_body: str = "walker"):
         while body:
             if body.pos is not None:
                 body.pos = body.pos * scale
+            if body.explicitinertial:
+                # Inertia given in the XML (not derived from geoms) must follow the
+                # geometry: mass ~ s^3, inertia ~ s^5, centre of mass ~ s.
+                body.mass = body.mass * scale**3
+                body.ipos = body.ipos * scale
+                body.inertia = body.inertia * scale**5
+                body.fullinertia = body.fullinertia * scale**5
             for geom in body.geoms:
                 geom.fromto = geom.fromto * scale
                 geom.size = geom.size * scale

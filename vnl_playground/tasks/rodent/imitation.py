@@ -112,11 +112,7 @@ class Imitation(ReferenceMotionMixin, rodent_base.RodentEnv):
                 contact buffer after vectorization.
         """
         super().__init__(config, config_overrides, num_worlds)
-        self.add_rodent(
-            rescale_factor=self._config.rescale_factor,
-            torque_actuators=self._config.torque_actuators,
-            rgba=(0, 0.5, 0.5, 1),  # Teal color
-        )
+        self._add_walker()
         self.compile()
         self.reference_clips = prepare_reference_clips(
             self._config,
@@ -154,6 +150,14 @@ class Imitation(ReferenceMotionMixin, rodent_base.RodentEnv):
                 f" ({self.reference_clips.scale_factor}).",
                 stacklevel=2,
             )
+
+    def _add_walker(self) -> None:
+        """Add the tracked walker to the scene. Subclasses with another body override this."""
+        self.add_rodent(
+            rescale_factor=self._config.rescale_factor,
+            torque_actuators=self._config.torque_actuators,
+            rgba=(0, 0.5, 0.5, 1),  # Teal color
+        )
 
     def reset(
         self,
@@ -211,8 +215,7 @@ class Imitation(ReferenceMotionMixin, rodent_base.RodentEnv):
         """
         # Preserve reference clocks in states saved for replay.
         state = state.replace(info=state.info.copy(), metrics=state.metrics.copy())
-        n_steps = int(self._config.ctrl_dt / self._config.sim_dt)
-        data = mjx_env.step(self.mjx_model, state.data, action, n_steps)
+        data = self._advance_physics(state.data, action)
 
         info = state.info
         info["reference_step"] = info["reference_step"] + 1
@@ -237,6 +240,11 @@ class Imitation(ReferenceMotionMixin, rodent_base.RodentEnv):
         )
         state.metrics["reference_frame_idx"] = self.get_reference_frame_idx(data, info)
         return state
+
+    def _advance_physics(self, data: mjx.Data, action: jax.Array) -> mjx.Data:
+        """Advance the simulation by one control step with ``action`` as the control."""
+        n_steps = int(self._config.ctrl_dt / self._config.sim_dt)
+        return mjx_env.step(self.mjx_model, data, action, n_steps)
 
     def _get_obs(self, data: mjx.Data, info: Mapping[str, Any]) -> Mapping[str, Any]:
         obs = collections.OrderedDict(
