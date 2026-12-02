@@ -78,13 +78,14 @@ python -m ipykernel install --user --name=track-mjx --display-name="Python (trac
 | Walker | Description |
 |--------|-------------|
 | **Rodent** | Biomechanical model of *Rattus norvegicus* (Long Evans) with 74 DoF and 38 torque actuators, derived from [Merel et al., 2018](https://arxiv.org/abs/1811.11711) |
+| **Rat v2** | The rodent skeleton with a 6-segment tail, 61 DoF, 38 torque actuators driven through joint-level action interfaces (torque, PD position, flexor-extensor muscles), and paw touch sensors, from [Bhattasali et al., 2026](https://arxiv.org/abs/2611.23364) ([rat-ncap](https://github.com/rat-ncap/rat-ncap)) |
 | **Fruitfly** | Anatomically-detailed model of *Drosophila melanogaster* with 102 DoF and 61 torque actuators, reconstructed from confocal microscopy ([Vaxenburg et al., 2025](https://doi.org/10.1038/s41586-025-09029-4)) |
 | **Mouse** | Musculoskeletal forelimb model of *Mus musculus* with 4 DoF and 9 Hill-type muscle actuators, built from light sheet microscopy data ([Gilmer et al., 2025](https://doi.org/10.1152/jn.00198.2024)) |
 | **Stick Bug** | Model of *Sungaya aeta* with 42 DoF and 42 joints across 43 rigid body segments, constructed from 3D photogrammetry via [scAnt](https://github.com/evo-biomech/scAnt) ([Plum & Labonte, 2021](https://doi.org/10.7717/peerj.11155)) |
 
 ## Available Environments
 
-All 12 environments are accessible via the registry: `registry.load("TaskName", config=cfg, ...)`.
+All 13 environments are accessible via the registry: `registry.load("TaskName", config=cfg, ...)`.
 
 ### Rodent
 
@@ -92,6 +93,7 @@ All 12 environments are accessible via the registry: `registry.load("TaskName", 
 |-------------|-------------|
 | `RodentImitation` | Multi-clip imitation learning from mocap with dense tracking rewards |
 | `RodentSparseImitation` | Sparse-reward imitation via elastic sequence matching (online DP) |
+| `RatV2Imitation` | Multi-clip imitation with the Rat v2 body; set `action_interface` to `torque`, `position`, `flexext` or `flexext_coact`, and `reference_data_path` to clips registered to Rat v2 |
 | `RodentRearing` | Raise head above target height relative to torso |
 | `RodentBowlEscape` | Escape from a bowl-shaped arena (supports vision) |
 | `RodentMaintainVelocity` | Track a target forward velocity in an open arena |
@@ -154,3 +156,12 @@ We adopt the `mujoco_playground` approach to environment and task management. He
 ### RL Training with Brax (demo scripts wip)
 
 This repo was originally built to house environments for [track-mjx](https://github.com/talmolab/track-mjx), which includes examples of task training using [Brax](https://github.com/google/brax). Demo scripts/notebooks in this repo are wip. Check out the [MuJoCo Playground](https://github.com/google-deepmind/mujoco_playground/tree/main/learning) for more examples. 
+
+## License
+
+This code is released under the [BSD 3-Clause License](LICENSE). The Rat v2 model
+(`vnl_playground/tasks/rodent/xmls/rat_v2.xml`) is derived from the rat model of
+[rat-ncap](https://github.com/rat-ncap/rat-ncap) ([Bhattasali et al., 2026](https://arxiv.org/abs/2611.23364)),
+itself derived from the [dm_control](https://github.com/google-deepmind/dm_control) rodent,
+and is licensed under the Apache License 2.0 (see [its license](vnl_playground/tasks/rodent/xmls/rat_v2.LICENSE)
+and the changes listed at the top of the model file).

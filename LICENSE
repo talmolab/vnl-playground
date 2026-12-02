@@ -26,3 +26,8 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+The Rat v2 model (`vnl_playground/tasks/rodent/xmls/rat_v2.xml`) is derived from the rat
+model of rat-ncap (https://github.com/rat-ncap/rat-ncap), itself derived from the
+dm_control rodent model, and is licensed under the Apache License 2.0 (see
+`vnl_playground/tasks/rodent/xmls/rat_v2.LICENSE`).

@@ -23,6 +23,7 @@ from vnl_playground.tasks.rodent import bowl_escape as rodent_bowl_escape
 from vnl_playground.tasks.rodent import imitation as rodent_imitation
 from vnl_playground.tasks.rodent import joystick as rodent_joystick
 from vnl_playground.tasks.rodent import maintain_velocity as rodent_maintain_velocity
+from vnl_playground.tasks.rodent import rat_v2_imitation
 from vnl_playground.tasks.rodent import rearing as rodent_rearing
 from vnl_playground.tasks.rodent import sparse_imitation as rodent_sparse_imitation
 from vnl_playground.tasks.stick import imitation as stick_imitation
@@ -35,6 +36,7 @@ from vnl_playground.tasks.wrappers import FlattenObsWrapper
 _envs = {
     "RodentImitation": rodent_imitation.Imitation,
     "RodentSparseImitation": rodent_sparse_imitation.SparseImitation,
+    "RatV2Imitation": rat_v2_imitation.RatV2Imitation,
     "RodentRearing": rodent_rearing.Rearing,
     "RodentBowlEscape": rodent_bowl_escape.BowlEscape,
     "RodentMaintainVelocity": rodent_maintain_velocity.MaintainVelocity,
@@ -52,6 +54,7 @@ _envs = {
 _cfgs = {
     "RodentImitation": rodent_imitation.default_config,
     "RodentSparseImitation": rodent_sparse_imitation.default_config,
+    "RatV2Imitation": rat_v2_imitation.default_config,
     "RodentRearing": rodent_rearing.default_config,
     "RodentBowlEscape": rodent_bowl_escape.default_config,
     "RodentMaintainVelocity": rodent_maintain_velocity.default_config,
@@ -70,6 +73,7 @@ _cfgs = {
 _reference_clip_envs = {
     "RodentImitation",
     "RodentSparseImitation",
+    "RatV2Imitation",
     "FruitflyImitation",
     "MouseImitation",
     "StickImitation",
