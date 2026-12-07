@@ -27,7 +27,9 @@ thermal dose is always accumulated and observed, but by default costs nothing.
 Config convention, no exceptions: **a scalar is deterministic and anything randomizable
 is a ``{"low", "high"}`` interval**, uniform per episode, with ``low == high``
 deterministic (consuming no randomness). The one non-uniform interval is
-``obs_noise_std``, log-uniform by default (``obs_noise_dist``, ``obs_noise_p_zero``).
+``obs_noise_std``, log-uniform by default (``obs_noise_dist``, ``obs_noise_p_zero``),
+and ``setpoint`` / ``init_x`` / ``init_y`` may leave a bound ``None`` to track the
+episode's plate (its temperature range / ``init_extent`` of its half-extents).
 The one discrete knob, ``gradient_type``, is always a string. Every interval is drawn in :meth:`Thermotaxis._init_info`, the single
 per-episode sampler, which hands :func:`Gradient.make_gradient` concrete numbers.
 """
@@ -58,7 +60,6 @@ from vnl_playground.tasks.reward_registry import RewardRegistry
 from vnl_playground.tasks.utils import (
     resolve_interval,
     sample_interval,
-    sample_intervals,
 )
 
 _registry = RewardRegistry()
@@ -136,8 +137,11 @@ def default_config() -> config_dict.ConfigDict:
         # the thermal region at construction. Widening it widens the start error, which
         # `temperature.exp_scale` is tuned against. The default origin start is 1.05 cm
         # from the isotherm at x = 1.0 (the body spawns ~0.05 cm behind the root).
+        # A None bound tracks THIS episode's plate: low -> -init_extent * L, high ->
+        # +init_extent * L, with L its `arena_lx` / `arena_ly` half-extent.
         init_x={"low": 0.0, "high": 0.0},
         init_y={"low": 0.0, "high": 0.0},
+        init_extent=0.95,  # 0.95 * 2 cm = +/- 1.9 on the default plate
         # Minimum start error as a MULTIPLE of `success.epsilon`; 0 disables it. Without
         # it a plate-sized start rectangle spawns the worm already inside the band ~10%
         # of the time, so `in_band` pays for holding still and the success metrics read
@@ -156,6 +160,9 @@ def default_config() -> config_dict.ConfigDict:
         # constructor prints the target and warns if the interval leaves the plate's
         # range (no isotherm -> unsolvable). Randomizing it across mid-plate is the
         # second search axis: the goal lands on either side, so the SIGN matters.
+        # A None bound tracks THIS episode's measured plate range (low -> plate min,
+        # high -> plate max), so {None, None} puts the isotherm uniformly anywhere on
+        # the plate whatever min_temp / temp_slope draw -- in cm, the same task.
         setpoint={"low": 22.5, "high": 22.5},
         # ------------------------------------------------------------ the PLATE
         # The plate's physics only; the target comes from `setpoint` above. Names are
@@ -596,15 +603,18 @@ class Thermotaxis(celegans_base.CelegansEnv):
         # starting out in the falloff is legal, just a weaker gradient to work with. Any
         # heading is legal (the hinge wraps), so it gets no extent.
         start_lx, start_ly = self._min_region_extent()
-        self._init_x = resolve_interval(self._config.init_x, "init_x", start_lx)
-        self._init_y = resolve_interval(self._config.init_y, "init_y", start_ly)
+        self._init_extent = float(self._config.get("init_extent", 0.95))
+        self._init_x = self._resolve_open_interval("init_x", start_lx)
+        self._init_y = self._resolve_open_interval("init_y", start_ly)
         self._init_rot = resolve_interval(self._config.init_rot, "init_rot")
-        self._setpoint = resolve_interval(self._config.setpoint, "setpoint")
+        self._setpoint = self._resolve_open_interval("setpoint")
         self._check_setpoint_reachable()
+        edge = f"{self._init_extent:g} L"
         print(
-            f"Worm will start in x={list(self._init_x)}, y={list(self._init_y)}, "
+            f"Worm will start in x={self._interval_str(self._init_x, '-' + edge, edge)}, "
+            f"y={self._interval_str(self._init_y, '-' + edge, edge)}, "
             f"heading={list(self._init_rot)} rad, "
-            f"setpoint={list(self._setpoint)} C "
+            f"setpoint={self._setpoint_str()} C "
             "(low == high on an axis is a fixed value)."
         )
         target = self._static_target_xy()
@@ -988,6 +998,78 @@ class Thermotaxis(celegans_base.CelegansEnv):
         """SMALLEST half-extents the config can draw, for every-episode checks."""
         return self._grad_interval("arena_lx")[0], self._grad_interval("arena_ly")[0]
 
+    def _resolve_open_interval(
+        self, name: str, extent: float | None = None
+    ) -> tuple[float | None, float | None]:
+        """``(low, high)`` for config ``name``; a ``None`` bound defers to the episode.
+
+        Two numbers go through :func:`resolve_interval` (and its ``extent`` warning).
+        One fixed bound may still invert against a plate draw.
+        """
+        spec = self._config[name]
+        try:
+            low, high = spec["low"], spec["high"]
+        except (TypeError, KeyError, IndexError) as exc:
+            raise ValueError(
+                f"{name} must be a mapping with 'low' and 'high' keys; got {spec!r}."
+            ) from exc
+        if low is not None and high is not None:
+            return resolve_interval(spec, name, extent)
+        return (
+            None if low is None else float(low),
+            None if high is None else float(high),
+        )
+
+    @staticmethod
+    def _sample_open_interval(
+        interval: tuple[float | None, float | None],
+        key: jax.Array,
+        low_default: jp.ndarray,
+        high_default: jp.ndarray,
+    ) -> jp.ndarray:
+        """``U(low, high)`` with ``None`` bounds filled per episode; fixed -> as before."""
+        low, high = interval
+        if low is not None and high is not None:
+            return sample_interval((low, high), key)
+        lo = low_default if low is None else jp.asarray(low, jp.float32)
+        hi = high_default if high is None else jp.asarray(high, jp.float32)
+        return jax.random.uniform(key, (), minval=lo, maxval=hi).astype(jp.float32)
+
+    @staticmethod
+    def _interval_str(interval, low_name: str, high_name: str) -> str:
+        """An interval for messages, naming its episode-tracking bounds."""
+        low, high = interval
+        return (
+            f"[{low_name if low is None else low}, {high_name if high is None else high}]"
+        )
+
+    def _setpoint_str(self) -> str:
+        """Setpoint interval for messages, naming plate-tracking bounds."""
+        return self._interval_str(self._setpoint, "plate min", "plate max")
+
+    @property
+    def _setpoint_fixed(self) -> bool:
+        """True if every episode draws the same setpoint (no plate-tracking bound)."""
+        low, high = self._setpoint
+        return low is not None and low == high
+
+    def _sample_setpoint(self, key: jax.Array, plate_range: jp.ndarray) -> jp.ndarray:
+        """This episode's setpoint: ``U(low, high)``, ``None`` bounds from ``plate_range``."""
+        return self._sample_open_interval(
+            self._setpoint, key, plate_range[0], plate_range[1]
+        )
+
+    def _sample_start(self, key: jax.Array, region: jp.ndarray) -> jp.ndarray:
+        """Root ``(x, y)``; ``None`` bounds are ``+/- init_extent`` of ``region``.
+
+        Splits ``key`` exactly as :func:`sample_intervals`, so fixed bounds draw as before.
+        """
+        kx, ky = jax.random.split(key, 2)
+        reach = self._init_extent * region
+        x = self._sample_open_interval(self._init_x, kx, -reach[0], reach[0])
+        y = self._sample_open_interval(self._init_y, ky, -reach[1], reach[1])
+        return jp.stack([x, y]).astype(jp.float32)
+
     def _check_setpoint_reachable(self) -> None:
         """Check the setpoint against the plate ranges the config actually draws.
 
@@ -1008,12 +1090,12 @@ class Thermotaxis(celegans_base.CelegansEnv):
         )
         if off.all():
             raise ValueError(
-                f"setpoint={list(self._setpoint)} is off-plate in every sampled "
+                f"setpoint={self._setpoint_str()} is off-plate in every sampled "
                 f"episode ({span}); no episode has a target level set."
             )
         if off.any():
             warnings.warn(
-                f"setpoint={list(self._setpoint)} is off-plate in {off.mean():.1%} of "
+                f"setpoint={self._setpoint_str()} is off-plate in {off.mean():.1%} of "
                 f"sampled episodes ({span}); those are unsolvable."
             )
         if (hi - lo < 1e-3).any():
@@ -1021,9 +1103,13 @@ class Thermotaxis(celegans_base.CelegansEnv):
 
     def _field_is_deterministic(self) -> bool:
         """True if every plate draw is the same (noise aside)."""
-        intervals = [self._setpoint, self._n_sources, *self._grad.values()]
+        intervals = [self._n_sources, *self._grad.values()]
         intervals += list(self._sources.values())
-        return len(self._shape_candidates) == 1 and all(lo == hi for lo, hi in intervals)
+        return (
+            self._setpoint_fixed
+            and len(self._shape_candidates) == 1
+            and all(lo == hi for lo, hi in intervals)
+        )
 
     def _static_target_xy(self) -> np.ndarray | None:
         """The target point for this config, or ``None`` if it varies per episode.
@@ -1262,13 +1348,13 @@ class Thermotaxis(celegans_base.CelegansEnv):
             plate_range[1] - plate_range[0]
         )
 
-        setpoint = sample_interval(self._setpoint, setpoint_key)
+        setpoint = self._sample_setpoint(setpoint_key, plate_range)
         if self._min_start_err > 0.0:
             # Rejection-sample the spawn clear of the target isotherm (see
             # `min_start_error_eps`); splitting `start_key` leaves other streams alone.
             cand_keys = jax.random.split(start_key, _START_CANDIDATES)
             cands = jax.vmap(
-                lambda k: sample_intervals((self._init_x, self._init_y), k)
+                lambda k: self._sample_start(k, region)
             )(cand_keys)
             errs = jp.abs(
                 jax.vmap(
@@ -1284,7 +1370,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
             idx = jp.where(jp.any(ok), jp.argmax(ok), jp.argmax(errs))
             start_xy = cands[idx]
         else:
-            start_xy = sample_intervals((self._init_x, self._init_y), start_key)
+            start_xy = self._sample_start(start_key, region)
         start_rot = sample_interval(self._init_rot, rot_key)
         return {
             "start_xy": start_xy,
