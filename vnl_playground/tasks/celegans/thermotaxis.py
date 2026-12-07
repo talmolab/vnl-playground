@@ -312,6 +312,10 @@ def default_config() -> config_dict.ConfigDict:
         obs_noise_std={"low": 0.0, "high": 0.0},
         obs_noise_dist="log_uniform",  # "log_uniform" (needs low > 0) | "uniform"
         obs_noise_p_zero=0.0,  # share of episodes with no noise, on top of the draw
+        # Units of obs_noise_std: "C" (degrees) or "cm" (linear plates only): the drawn
+        # std is a position-equivalent error, scaled by this episode's temp_slope to C,
+        # so the noise is equally hard on shallow and steep plates.
+        obs_noise_units="C",
         obs_delay=0,
         max_obs_delay=4,
         sensor_tau=0.0,
@@ -932,6 +936,15 @@ class Thermotaxis(celegans_base.CelegansEnv):
             )
         if not 0.0 <= p_zero <= 1.0:
             raise ValueError(f"obs_noise_p_zero ({p_zero}) must be in [0, 1].")
+        units = str(self._config.get("obs_noise_units", "C"))
+        if units not in ("C", "cm"):
+            raise ValueError(f"obs_noise_units must be 'C' or 'cm'; got {units!r}.")
+        if units == "cm" and self._shape_candidates != ["linear"]:
+            raise ValueError(
+                "obs_noise_units='cm' needs gradient_type='linear'; got "
+                f"{self._shape_candidates}."
+            )
+        self._obs_noise_in_cm = units == "cm"
         self._obs_noise = (low, high)
         self._obs_noise_dist = dist
         self._obs_noise_p_zero = p_zero
@@ -1410,6 +1423,8 @@ class Thermotaxis(celegans_base.CelegansEnv):
 
         setpoint = self._sample_setpoint(setpoint_key, plate_range)
         success_eps = self._episode_eps(plate["temp_slope"])
+        if self._obs_noise_in_cm:  # cm-equivalent draw -> degrees on this plate
+            obs_noise_std = (obs_noise_std * plate["temp_slope"]).astype(jp.float32)
         if self._min_start_mult > 0.0:
             # Rejection-sample the spawn clear of the target isotherm (see
             # `min_start_error_eps`); splitting `start_key` leaves other streams alone.
@@ -1452,7 +1467,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
             "ambient_temp": ambient.astype(jp.float32),
             "rng": stream_key,  # persistent obs-noise stream
             "noise_key": noise_key,  # refreshed each step
-            "obs_noise_std": obs_noise_std,  # this episode's sensor-noise std (C)
+            "obs_noise_std": obs_noise_std,  # this episode's sensor-noise std, in C
             # Ring buffer of past readings, shared by the obs delay and history.
             "temp_history": jp.zeros(self._buf_len, dtype=jp.float32),
             # Observed vs true sensor temperature, for logging (see `_record_obs_temp`).
