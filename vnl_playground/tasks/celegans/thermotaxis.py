@@ -26,8 +26,9 @@ thermal dose is always accumulated and observed, but by default costs nothing.
 
 Config convention, no exceptions: **a scalar is deterministic and anything randomizable
 is a ``{"low", "high"}`` interval**, uniform per episode, with ``low == high``
-deterministic (consuming no randomness). The one discrete knob, ``gradient_type``, is
-always a string. Every interval is drawn in :meth:`Thermotaxis._init_info`, the single
+deterministic (consuming no randomness). The one non-uniform interval is
+``obs_noise_std``, log-uniform by default (``obs_noise_dist``, ``obs_noise_p_zero``).
+The one discrete knob, ``gradient_type``, is always a string. Every interval is drawn in :meth:`Thermotaxis._init_info`, the single
 per-episode sampler, which hands :func:`Gradient.make_gradient` concrete numbers.
 """
 
@@ -286,7 +287,11 @@ def default_config() -> config_dict.ConfigDict:
         # Observation realism, all off by default and independent: additive white noise,
         # pure transport delay in control steps (<= max_obs_delay), and a first-order
         # sensor response lag in seconds (<= 0 disables).
-        obs_noise_std=0.0,
+        # Sensor noise std (C) is drawn once per episode, the noise itself per step.
+        # Fixed level: low == high. Override as obs_noise_std.low/.high, not a scalar.
+        obs_noise_std={"low": 0.0, "high": 0.0},
+        obs_noise_dist="log_uniform",  # "log_uniform" (needs low > 0) | "uniform"
+        obs_noise_p_zero=0.0,  # share of episodes with no noise, on top of the draw
         obs_delay=0,
         max_obs_delay=4,
         sensor_tau=0.0,
@@ -571,7 +576,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         # obs_delay can be raised up to that without resizing anything.
         self._obs_delay = int(self._config.obs_delay)
         self._obs_history = int(self._config.obs_history)
-        self._obs_noise_std = float(self._config.obs_noise_std)
+        self._resolve_obs_noise()
         if self._obs_delay < 0 or self._obs_history < 0:
             raise ValueError(
                 f"obs_delay ({self._obs_delay}) and obs_history "
@@ -844,6 +849,53 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 "start error is too small for shaping to matter -- move init_x / "
                 "setpoint apart."
             )
+
+    def _resolve_obs_noise(self) -> None:
+        """Validate the per-episode sensor-noise std distribution."""
+        low, high = resolve_interval(self._config.obs_noise_std, "obs_noise_std")
+        dist = str(self._config.obs_noise_dist)
+        p_zero = float(self._config.obs_noise_p_zero)
+        if low < 0.0:
+            raise ValueError(f"obs_noise_std low ({low}) must be >= 0.")
+        if dist not in ("log_uniform", "uniform"):
+            raise ValueError(
+                f"obs_noise_dist must be 'log_uniform' or 'uniform'; got {dist!r}."
+            )
+        if dist == "log_uniform" and low < high and low <= 0.0:
+            raise ValueError(
+                f"log_uniform obs_noise_std needs low > 0 (got {low}); use "
+                "obs_noise_p_zero for noiseless episodes."
+            )
+        if not 0.0 <= p_zero <= 1.0:
+            raise ValueError(f"obs_noise_p_zero ({p_zero}) must be in [0, 1].")
+        self._obs_noise = (low, high)
+        self._obs_noise_dist = dist
+        self._obs_noise_p_zero = p_zero
+        # Static switch: the per-step draw is compiled out when no episode can be noisy.
+        self._obs_noise_on = high > 0.0 and p_zero < 1.0
+
+    def _sample_obs_noise_std(self, key: jax.Array) -> jp.ndarray:
+        """This episode's sensor-noise std: 0 w.p. p_zero, else a (log-)uniform draw.
+
+        Deterministic parts (low == high, p_zero in {0, 1}) consume no randomness.
+        """
+        low, high = self._obs_noise
+        zero_key, std_key = jax.random.split(key)
+        if low == high:
+            std = jp.asarray(low, dtype=jp.float32)
+        elif self._obs_noise_dist == "log_uniform":
+            std = jp.exp(
+                jax.random.uniform(std_key, (), minval=np.log(low), maxval=np.log(high))
+            )
+        else:
+            std = jax.random.uniform(std_key, (), minval=low, maxval=high)
+        if self._obs_noise_p_zero >= 1.0:
+            return jp.zeros((), jp.float32)
+        if self._obs_noise_p_zero > 0.0:
+            std = jp.where(
+                jax.random.uniform(zero_key, ()) < self._obs_noise_p_zero, 0.0, std
+            )
+        return std.astype(jp.float32)
 
     def _resolve_field_config(self) -> None:
         """Resolve gaussian sources, field noise and dynamics; build ``self._field``."""
@@ -1170,6 +1222,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         source_key, noise_field_key, field_rng = jax.random.split(
             jax.random.fold_in(rng, 1), 3
         )
+        obs_noise_std = self._sample_obs_noise_std(jax.random.fold_in(rng, 2))
 
         # The plate: one key per parameter, so a deterministic one does not shift the
         # others' draws, plus one for the shape choice.
@@ -1251,6 +1304,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
             "ambient_temp": ambient.astype(jp.float32),
             "rng": stream_key,  # persistent obs-noise stream
             "noise_key": noise_key,  # refreshed each step
+            "obs_noise_std": obs_noise_std,  # this episode's sensor-noise std (C)
             # Ring buffer of past readings, shared by the obs delay and history.
             "temp_history": jp.zeros(self._buf_len, dtype=jp.float32),
             # Observed vs true sensor temperature, for logging (see `_record_obs_temp`).
@@ -1404,8 +1458,8 @@ class Thermotaxis(celegans_base.CelegansEnv):
         else:
             info["sensor_state"] = true_temp
         reading = info["sensor_state"]
-        if self._obs_noise_std > 0.0:
-            reading = reading + self._obs_noise_std * jax.random.normal(
+        if self._obs_noise_on:
+            reading = reading + info["obs_noise_std"] * jax.random.normal(
                 info["noise_key"], ()
             )
         idx = info["hist_index"]
@@ -1773,6 +1827,8 @@ class Thermotaxis(celegans_base.CelegansEnv):
             info["off_plate"], float
         )
         metrics["region/left_plate"] = jp.astype(info["just_left_plate"], float)
+        # Constant per episode, so the per-step mean is the episode's draw.
+        metrics["obs/noise_std/per_step"] = info["obs_noise_std"]
         self._error_reduction_metrics(data, info, metrics)
 
         return done
