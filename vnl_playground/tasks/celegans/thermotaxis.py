@@ -112,8 +112,10 @@ _GRADIENT_PARAMS = (
     "grad_rot",
 )
 
-# Per-episode field-noise intervals (`field_noise.*`); n_features is static.
+# Per-episode field-noise intervals (`field_noise.*`).
 _NOISE_PARAMS = ("std", "length_scale", "tau")
+# Random Fourier features per noise field: numerical accuracy, not physics.
+_NOISE_FEATURES = 64
 
 # Plate grid used at reset to measure the field's range (ambient, max error, checks).
 _RANGE_GRID = 33
@@ -241,9 +243,10 @@ def default_config() -> config_dict.ConfigDict:
         # frozen and drifting episodes. Under diffusion the drift is a heat source.
         field_noise=dict(
             std={"low": 0.0, "high": 0.0},
+            # cm, > 0; useful ~0.1 (fine ripples) .. ~4 (one tilt across the plate).
             length_scale={"low": 0.5, "high": 0.5},
+            # s, any real; useful ~ctrl_dt (white in time) .. ~episode (near frozen).
             tau={"low": 0.0, "high": 0.0},
-            n_features=64,  # random Fourier features
         ),
         # "static": the field never changes (except drifting noise). "diffusing": it is
         # rasterized onto an nx x ny plate grid and follows dT/dt = alpha lap(T) at
@@ -970,7 +973,6 @@ class Thermotaxis(celegans_base.CelegansEnv):
             for name in _NOISE_PARAMS
         }
         self._noise_on = self._noise["std"][1] > 0.0
-        self._n_features = int(fn.n_features)
         if self._noise_on and self._noise["length_scale"][0] <= 0.0:
             raise ValueError("field_noise.length_scale must be > 0.")
 
@@ -1370,7 +1372,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
             noise_keys[-1],
             noise_draw["std"],
             jp.maximum(noise_draw["length_scale"], 1e-6),
-            self._n_features,
+            _NOISE_FEATURES,
             tau=noise_draw["tau"],
         )
         field = self._field.init(shape_id, params, noise, region)
