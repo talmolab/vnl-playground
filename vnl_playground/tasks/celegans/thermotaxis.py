@@ -22,7 +22,8 @@ peaks one sigma out and is dead by three.
 Two asymmetries are deliberate. Temperature is *sensed* at the head, as the animal does,
 but the reward and success test are evaluated at the body centroid -- the head's gait
 sweep moves its temperature several times faster than the worm's net progress. And
-thermal dose is always accumulated and observed, but by default costs nothing.
+thermal dose is always accumulated, but by default costs nothing (and is observed only
+with ``thermal.observe_dose``).
 
 Config convention, no exceptions: **a scalar is deterministic and anything randomizable
 is a ``{"low", "high"}`` interval**, uniform per episode, with ``low == high``
@@ -267,12 +268,16 @@ def default_config() -> config_dict.ConfigDict:
         reward_body="centroid",
         # Thermal stress: a dimensionless hinge, 0 inside [setpoint - cold_tol, setpoint +
         # hot_tol] and linear outside it (asymmetric -- heat is the noxious side). Its
-        # time integral, the "dose", is always accumulated and observed; making it matter
-        # is opt-in via the `thermal_stress` reward or a `thermal_dose` termination.
+        # time integral, the "dose", is always accumulated; making it matter is opt-in via
+        # the `thermal_stress` reward or a `thermal_dose` termination.
         thermal=dict(
             hot_tol=2.0,
             cold_tol=4.0,
             dose_scale=30.0,  # divides the dose to make the observed value O(1)
+            # Append dose / dose_scale to task_obs. The tolerances are in C, so on steep
+            # plates an unused dose is a large, growing input that slows learning; turn it
+            # off unless the dose costs something. True keeps old checkpoints' obs width.
+            observe_dose=True,
         ),
         # What SUCCESS means, in one place: `epsilon` is the band half-width and
         # `hold_steps` how many CONSECUTIVE steps inside it count as reaching the
@@ -411,6 +416,13 @@ class Thermotaxis(celegans_base.CelegansEnv):
         """
         super().__init__(config, config_overrides)
         self._rng = rng
+        if "thermal_dose" in self._config.termination_criteria and not (
+            self._config.thermal.observe_dose
+        ):
+            warnings.warn(
+                "thermal_dose termination with thermal.observe_dose=False: the policy "
+                "cannot see the state that ends its episode."
+            )
 
         # Resolve every static interval up front, so the per-episode path never touches
         # the ConfigDict and a bad `gradient_type` fails here rather than at first reset.
@@ -1649,6 +1661,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         ..., T_{t-obs_history} - setpoint, dose / dose_scale]`` -- the same self-state
         prefix the other walker tasks use, then the thermosensory block newest-first with
         dose last, so an index inside it keeps its meaning as ``obs_history`` changes.
+        The dose entry exists only with ``thermal.observe_dose``.
 
         Temperature is reported *relative to the setpoint*, signed. That matches the
         biology (AFD's threshold is plastic and tracks the cultivation temperature, so
@@ -1671,6 +1684,12 @@ class Thermotaxis(celegans_base.CelegansEnv):
         testing whether learning is limited by partial observability, but not a signal
         the animal has.
         """
+        thermal = self._config.thermal
+        dose = (
+            [jp.reshape(info["dose"] / float(thermal.dose_scale), (1,))]
+            if thermal.observe_dose
+            else []
+        )
         task_obs = jp.concatenate(
             [
                 info["prev_action"],
@@ -1679,7 +1698,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 self._get_touch_sensors(data),
                 # self._get_origin(data),
                 self._sense_temperature(data, info) - info["setpoint"],
-                jp.reshape(info["dose"] / float(self._config.thermal.dose_scale), (1,)),
+                *dose,
             ]
         )
         obs = collections.OrderedDict(
