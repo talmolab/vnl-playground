@@ -2569,11 +2569,14 @@ class Thermotaxis(celegans_base.CelegansEnv):
         fps: float | None = None,
         vid_path: str | None = None,
         frame_indices: Sequence[int] | None = None,
+        legend: bool = True,
     ) -> list[np.ndarray]:
         """Top-down matplotlib view of the worm's path over the thermal field (CPU only).
 
-        Draws the field as an image with the worm as a point plus its trail, the setpoint
-        marker and its iso-``setpoint`` contour, cm axes and a colorbar. Needs no
+        Draws the plate (plus whatever surround the head's path reaches) coloured relative to the setpoint
+        (blue colder, red warmer), the worm's head as a point plus its trail, the
+        iso-``setpoint`` contour (the goal), the plate edge / walls, cm axes, a colorbar
+        and a legend below the axes. Needs no
         MuJoCo/GL and does not show the body/gait -- use :meth:`render` with a camera
         like ``"top-worm"`` for that.
 
@@ -2587,6 +2590,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
             vid_path: If given, also write the frames to this path.
             frame_indices: Draw only these steps (trail and cumulative reward still
                 use the whole trajectory); ``None`` draws every step.
+            legend: Key the field colours and overlays below the axes.
 
         Returns:
             List of rendered RGB frames (HxWx3 uint8).
@@ -2596,26 +2600,29 @@ class Thermotaxis(celegans_base.CelegansEnv):
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
         from matplotlib.backends.backend_agg import FigureCanvasAgg
-        from matplotlib.colors import LinearSegmentedColormap
+        from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Patch
 
         if len(trajectory) == 0:
             return []
 
         info0 = trajectory[0].info
         setpoint = float(np.asarray(info0["setpoint"]))
-        setpoint_loc = self._episode_target_xy(info0)
-        # Frame this EPISODE's plate, not the largest drawable one: the point of this
-        # view is where the worm went relative to the plate it was actually given.
+        # Frame this EPISODE's plate, grown to hold the head's whole path if it leaves
+        # (fixed over frames), plus a sliver so edge lines are not clipped.
         region = np.asarray(info0["region"], dtype=np.float32)
         plate_lx, plate_ly = float(region[0]), float(region[1])
-        arena_lx, arena_ly = self._field_extent(region)
+        # The head's path: it is what reads the gradient, and it shows the gait's sweep.
+        head_bid = self.mj_model.body(f"{self._config.sensor_body}{self.suffix}").id
+        wpos = np.array([np.asarray(s.data.xpos)[head_bid, :2] for s in trajectory])
+        pad = 0.03 * max(plate_lx, plate_ly)
+        x0, x1 = min(-plate_lx, wpos[:, 0].min()) - pad, max(plate_lx, wpos[:, 0].max()) + pad
+        y0, y1 = min(-plate_ly, wpos[:, 1].min()) - pad, max(plate_ly, wpos[:, 1].max()) + pad
 
         # Smooth field for imshow / contour; display only.
         n = 200
-        cgx, cgy = np.meshgrid(
-            np.linspace(-arena_lx, arena_lx, n),
-            np.linspace(-arena_ly, arena_ly, n),
-        )
+        cgx, cgy = np.meshgrid(np.linspace(x0, x1, n), np.linspace(y0, y1, n))
         cpts = jp.asarray(np.stack([cgx.ravel(), cgy.ravel()], axis=-1))
         field_of = jax.jit(
             lambda info: jax.vmap(lambda p: self._temperature_at(p, info))(cpts)
@@ -2627,6 +2634,15 @@ class Thermotaxis(celegans_base.CelegansEnv):
         # field), so the falloff's cold tail saturates instead of squeezing the colorbar.
         on_plate = (np.abs(cgx) <= plate_lx) & (np.abs(cgy) <= plate_ly)
         fvmin, fvmax = float(field[on_plate].min()), float(field[on_plate].max())
+        # Centre the diverging map on the setpoint: blue = colder than it, red = warmer,
+        # the purple seam = the goal isotherm. Kept strictly around the setpoint even if
+        # the plate never reaches it (TwoSlopeNorm needs vmin < vcenter < vmax).
+        pad = 1e-3 * max(fvmax - fvmin, 1.0)
+        norm = TwoSlopeNorm(
+            vcenter=setpoint,
+            vmin=min(fvmin, setpoint - pad),
+            vmax=max(fvmax, setpoint + pad),
+        )
 
         cmap = LinearSegmentedColormap.from_list(
             "thermo",
@@ -2639,9 +2655,39 @@ class Thermotaxis(celegans_base.CelegansEnv):
             ],
         )
 
-        # The head's path: it is what reads the gradient, and it shows the gait's sweep.
-        head_bid = self.mj_model.body(f"{self._config.sensor_body}{self.suffix}").id
-        wpos = np.array([np.asarray(s.data.xpos)[head_bid, :2] for s in trajectory])
+        # Legend, built once. Overlay entries mirror the artists drawn below.
+        cold, warm = "#285fd7", "#d72d37"
+        legend_handles = [
+            Patch(facecolor=cold, edgecolor="white", label="colder than setpoint"),
+            Patch(facecolor=warm, edgecolor="white", label="warmer than setpoint"),
+            Line2D([], [], color="lime", linestyle="--", linewidth=1.2,
+                   label=f"goal: T = setpoint ({setpoint:.2f} C)"),
+        ]
+        if self.has_walls:
+            wall_lx, wall_ly = self._wall_extent()
+            if np.allclose([wall_lx, wall_ly], [plate_lx, plate_ly], atol=1e-3):
+                legend_handles.append(
+                    Line2D([], [], color="white", linewidth=2.0, label="plate edge = walls")
+                )
+            else:
+                legend_handles += [
+                    Line2D([], [], color="white", linewidth=0.8, alpha=0.6, label="plate edge"),
+                    Line2D([], [], color="white", linewidth=2.0, label="walls"),
+                ]
+        else:
+            legend_handles.append(
+                Line2D([], [], color="white", linewidth=0.8, alpha=0.6,
+                       label="plate edge")
+            )
+        if show_trail:
+            legend_handles.append(
+                Line2D([], [], color="black", linestyle="--", linewidth=1.2, alpha=0.7,
+                       label="head path")
+            )
+        legend_handles.append(
+            Line2D([], [], color="black", marker="o", linestyle="none",
+                   markersize=point_size, label="head (temperature sensor)")
+        )
 
         term_names = list(self.config.termination_criteria.keys())
         dpi = 100
@@ -2659,10 +2705,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
             im = ax.imshow(
                 field,
                 origin="lower",
-                extent=[-arena_lx, arena_lx, -arena_ly, arena_ly],
+                extent=[x0, x1, y0, y1],
                 cmap=cmap,
-                vmin=fvmin,
-                vmax=fvmax,
+                norm=norm,
                 aspect="equal",
             )
             ax.contour(
@@ -2702,15 +2747,6 @@ class Thermotaxis(celegans_base.CelegansEnv):
                         alpha=0.95,
                     )
                 )
-            ax.plot(
-                setpoint_loc[0],
-                setpoint_loc[1],
-                marker="*",
-                color="lime",
-                markersize=13,
-                markeredgecolor="black",
-                markeredgewidth=0.6,
-            )
             if show_trail and i > 0:
                 ax.plot(
                     wpos[: i + 1, 0],
@@ -2721,11 +2757,26 @@ class Thermotaxis(celegans_base.CelegansEnv):
                     alpha=0.7,
                 )
             ax.plot(wpos[i, 0], wpos[i, 1], "o", color="black", markersize=point_size)
-            ax.set_xlim(-arena_lx, arena_lx)
-            ax.set_ylim(-arena_ly, arena_ly)
+            ax.set_xlim(x0, x1)
+            ax.set_ylim(y0, y1)
             ax.set_xlabel("x (cm)")
             ax.set_ylabel("y (cm)")
-            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="temperature")
+            cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="temperature (C)")
+            cbar.ax.axhline(setpoint, color="lime", linestyle="--", linewidth=1.2)
+            if legend:
+                leg = ax.legend(
+                    handles=legend_handles,
+                    loc="upper center",
+                    bbox_to_anchor=(0.5, -0.13),  # below the x label, outside the plate
+                    ncol=3,
+                    fontsize=6.5,
+                    facecolor="#808080",  # mid grey: both swatches, lime, white and black show
+                    edgecolor="white",
+                    framealpha=0.9,
+                    labelcolor="white",
+                    handlelength=2.2,
+                )
+                leg.set_zorder(10)
             if annotate:
                 temp = float(self._temperature_at(jp.asarray(wpos[i]), state.info))
                 fired = [
