@@ -274,9 +274,11 @@ def default_config() -> config_dict.ConfigDict:
             cold_tol=4.0,
             dose_scale=30.0,  # divides the dose to make the observed value O(1)
         ),
-        # What SUCCESS means, in one place: `epsilon` is the band half-width in degrees
-        # and `hold_steps` how many CONSECUTIVE steps inside it count as reaching the
-        # setpoint. `epsilon` is shared with the `in_band` reward -- paying for one band
+        # What SUCCESS means, in one place: `epsilon` is the band half-width and
+        # `hold_steps` how many CONSECUTIVE steps inside it count as reaching the
+        # setpoint. `epsilon_units` "C" reads it in degrees; "cm" (linear plates only)
+        # in distance from the isotherm, i.e. `epsilon * temp_slope` C per episode, so the
+        # band keeps its spatial width as the slope is swept or randomized. `epsilon` is shared with the `in_band` reward -- paying for one band
         # and scoring on another is a mismatch -- but `hold_steps` deliberately is not
         # (see that term). Four metrics come out of it, shaped for the eval wrapper's
         # sum-over-episode aggregation:
@@ -290,7 +292,7 @@ def default_config() -> config_dict.ConfigDict:
         #   error_reduction/normalized          -> the same over err_start: 0 = no
         #                                          reduction, 1 = sitting on the setpoint
         #   error_reduction/normalized/per_step -> mean per-step normalized drop
-        success=dict(epsilon=0.5, hold_steps=20),
+        success=dict(epsilon=0.5, epsilon_units="C", hold_steps=20),
         # Observation realism, all off by default and independent: additive white noise,
         # pure transport delay in control steps (<= max_obs_delay), and a first-order
         # sensor response lag in seconds (<= 0 disables).
@@ -559,15 +561,14 @@ class Thermotaxis(celegans_base.CelegansEnv):
             + max([0.0] + [float(bonus) for bonus in bonuses])
         )
 
-        # The success band, cached from the one place that defines it (`config.success`);
+        # The success band, from the one place that defines it (`config.success`). Its
+        # per-episode value in degrees is `info["success_eps"]` (see `_episode_eps`);
         # step() advances the in-band counter, terminations and rewards only read it.
-        self._success_eps = float(self._config.success.epsilon)
+        self._resolve_success_band()
         self._success_hold = max(int(self._config.success.hold_steps), 1)
-        # Minimum spawn distance from the target isotherm, in degrees. Static, so
+        # Minimum spawn distance from the target isotherm, in bands. Static, so
         # `_init_info`'s rejection branch is decided at trace time.
-        self._min_start_err = (
-            float(self._config.min_start_error_eps) * self._success_eps
-        )
+        self._min_start_mult = float(self._config.min_start_error_eps)
 
         # Forward-Euler blend coefficient for the RC sensor lag, clamped to 1 so a tau
         # below the control step just tracks the true temperature.
@@ -851,14 +852,40 @@ class Thermotaxis(celegans_base.CelegansEnv):
         )
         # A width below the success band means the dense channel is ~flat everywhere the
         # worm still has work to do -- it only pays once the episode is already won.
-        if scale < self._success_eps:
+        if scale < self._nominal_eps():
             warnings.warn(
                 f"Auto-tuned exp_scale ({scale:.3f}) is below the "
-                f"reached_setpoint epsilon ({self._success_eps}), so the dense reward "
+                f"reached_setpoint epsilon ({self._nominal_eps():.3f} C), so the dense reward "
                 "is essentially flat outside the success band and guides nothing. The "
                 "start error is too small for shaping to matter -- move init_x / "
                 "setpoint apart."
             )
+
+    def _resolve_success_band(self) -> None:
+        """Validate ``success.epsilon`` and its units (``"C"`` or ``"cm"``)."""
+        self._success_eps = float(self._config.success.epsilon)
+        units = str(self._config.success.get("epsilon_units", "C"))
+        if units not in ("C", "cm"):
+            raise ValueError(f"success.epsilon_units must be 'C' or 'cm'; got {units!r}.")
+        if units == "cm" and self._shape_candidates != ["linear"]:
+            # Only a linear plate has one slope to convert by; elsewhere it varies in space.
+            raise ValueError(
+                "success.epsilon_units='cm' needs gradient_type='linear'; got "
+                f"{self._shape_candidates}."
+            )
+        self._eps_in_cm = units == "cm"
+
+    def _episode_eps(self, temp_slope: jp.ndarray) -> jp.ndarray:
+        """This episode's band half-width in degrees, given its plate slope (C/cm)."""
+        if self._eps_in_cm:
+            return (self._success_eps * temp_slope).astype(jp.float32)
+        return jp.asarray(self._success_eps, dtype=jp.float32)
+
+    def _nominal_eps(self) -> float:
+        """Band half-width in degrees at the mid slope, for constructor messages."""
+        if self._eps_in_cm:
+            return self._success_eps * float(np.mean(self._grad["temp_slope"]))
+        return self._success_eps
 
     def _resolve_obs_noise(self) -> None:
         """Validate the per-episode sensor-noise std distribution."""
@@ -1349,7 +1376,8 @@ class Thermotaxis(celegans_base.CelegansEnv):
         )
 
         setpoint = self._sample_setpoint(setpoint_key, plate_range)
-        if self._min_start_err > 0.0:
+        success_eps = self._episode_eps(plate["temp_slope"])
+        if self._min_start_mult > 0.0:
             # Rejection-sample the spawn clear of the target isotherm (see
             # `min_start_error_eps`); splitting `start_key` leaves other streams alone.
             cand_keys = jax.random.split(start_key, _START_CANDIDATES)
@@ -1364,7 +1392,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 )(cands)
                 - setpoint
             )
-            ok = errs >= self._min_start_err
+            ok = errs >= self._min_start_mult * success_eps
             # First qualifying candidate, else the farthest -- the best available rather
             # than a silent violation.
             idx = jp.where(jp.any(ok), jp.argmax(ok), jp.argmax(errs))
@@ -1376,6 +1404,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
             "start_xy": start_xy,
             "start_rot": start_rot,
             "setpoint": setpoint,
+            "success_eps": success_eps,  # band half-width in C (see `success`)
             "temp_field": params,  # the noiseless initial shape
             "shape_id": shape_id,
             "field": field,  # live field state, advanced by step()
@@ -1496,7 +1525,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         # reports where the worm actually is. Their latches are not seeded (see
         # `_init_info`), and this is moot under the default `min_start_error_eps`.
         info["in_band_steps"] = jp.astype(
-            info["prev_err"] < self._success_eps, jp.int32
+            info["prev_err"] < info["success_eps"], jp.int32
         )
         info["off_plate"] = self._off_plate(data, info)
         # Wall contact, already resolved by `_set_root`'s forward.
@@ -1556,7 +1585,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         # Interoceptive state, updated before obs/terminations read it. The in-band run
         # resets to 0 the moment the body leaves, so `hold_steps` means *consecutive*.
         info["dose"] = info["dose"] + self._thermal_stress(data, info) * self.ctrl_dt
-        in_band = self._temp_error(data, info) < self._success_eps
+        in_band = self._temp_error(data, info) < info["success_eps"]
         info["in_band_steps"] = jp.where(in_band, info["in_band_steps"] + 1, 0).astype(
             jp.int32
         )
@@ -1768,7 +1797,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
     def _in_band_bonus(self, data, info, metrics, weight) -> float:
         """Per-step bonus while the reward point is inside the success band.
 
-        Pays ``weight`` on every step with ``|T(body) - setpoint| < success.epsilon``,
+        Pays ``weight`` on every step with ``|T(body) - setpoint| < info["success_eps"]``,
         with no hold requirement by design: a payout gated on N consecutive steps is
         farmable by leaving and re-entering to re-arm it. ``success.hold_steps`` governs
         the metric and the optional termination only. Reads ``in_band_steps > 0`` rather
