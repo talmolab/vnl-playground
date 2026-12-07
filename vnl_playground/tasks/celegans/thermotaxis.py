@@ -177,6 +177,9 @@ def default_config() -> config_dict.ConfigDict:
         # linear slope in C/cm. The max is derived: min + 2 * slope * reach along g.
         min_temp={"low": 15.0, "high": 15.0},
         temp_slope={"low": 2.5, "high": 2.5},
+        # Per-episode slope draw: "uniform" or "log_uniform" (needs low > 0; equal
+        # weight per decade, for ranges spanning shallow to steep plates).
+        temp_slope_dist="uniform",
         # Half-extents of the thermal region, in cm: a genuine per-episode plate size
         # (stored in `info["region"]`), not just a slope knob. Only the RENDERED floor
         # and the model geometry use the static upper bound, being built once.
@@ -433,6 +436,15 @@ class Thermotaxis(celegans_base.CelegansEnv):
             name: resolve_interval(self._config[name], name)
             for name in _GRADIENT_PARAMS
         }
+        slope_dist = str(self._config.get("temp_slope_dist", "uniform"))
+        if slope_dist not in ("uniform", "log_uniform"):
+            raise ValueError(
+                f"temp_slope_dist must be 'uniform' or 'log_uniform'; got {slope_dist!r}."
+            )
+        lo, hi = self._grad["temp_slope"]
+        if slope_dist == "log_uniform" and lo <= 0.0:
+            raise ValueError(f"log_uniform temp_slope needs low > 0 (got {lo}).")
+        self._slope_log = slope_dist == "log_uniform" and lo < hi  # static switch
         self._shape_candidates = Gradient.candidate_types(self._config.gradient_type)
         self._outside = {
             name: resolve_interval(self._config[name], name) for name in _OUTSIDE_PARAMS
@@ -1358,6 +1370,13 @@ class Thermotaxis(celegans_base.CelegansEnv):
             name: sample_interval(self._grad[name], key)
             for name, key in zip(_GRADIENT_PARAMS, grad_keys)
         }
+        if self._slope_log:  # same key as the uniform draw it replaces
+            lo, hi = self._grad["temp_slope"]
+            u = jax.random.uniform(
+                grad_keys[_GRADIENT_PARAMS.index("temp_slope")], (),
+                minval=np.log(lo), maxval=np.log(hi),
+            )
+            plate["temp_slope"] = jp.exp(u).astype(jp.float32)
         shape_id = Gradient.sample_shape_id(self._shape_candidates, grad_keys[-1])
         sources = self._sample_sources(source_key)
         params = Gradient.make_gradient(shape_id, sources=sources, **plate)
