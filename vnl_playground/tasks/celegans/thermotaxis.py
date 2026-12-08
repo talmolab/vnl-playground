@@ -316,6 +316,10 @@ def default_config() -> config_dict.ConfigDict:
         # std is a position-equivalent error, scaled by this episode's temp_slope to C,
         # so the noise is equally hard on shallow and steep plates.
         obs_noise_units="C",
+        # Also emit obs["privileged_state"] for an asymmetric critic (train with
+        # obs_keys.value=privileged_state): task_obs plus the reward's inputs at the
+        # reward point (see `_privileged_extras`). The policy's obs is unchanged.
+        privileged_obs=False,
         obs_delay=0,
         max_obs_delay=4,
         sensor_tau=0.0,
@@ -615,6 +619,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         # obs_delay can be raised up to that without resizing anything.
         self._obs_delay = int(self._config.obs_delay)
         self._obs_history = int(self._config.obs_history)
+        self._privileged_obs = bool(self._config.get("privileged_obs", False))
         self._resolve_obs_noise()
         if self._obs_delay < 0 or self._obs_history < 0:
             raise ValueError(
@@ -1287,6 +1292,16 @@ class Thermotaxis(celegans_base.CelegansEnv):
             xy,
         )
 
+    def _base_temperature_at(self, xy: jp.ndarray, info: Mapping[str, Any]) -> jp.ndarray:
+        """:meth:`_temperature_at` on the noiseless initial plate (no noise, no diffusion)."""
+        region, ambient = info["region"], info["ambient_temp"]
+        proj = jp.clip(xy, -region, region)
+        edge_temp = Gradient.evaluate(info["shape_id"], info["temp_field"], proj)
+        d2 = jp.sum(jp.square(xy - proj))
+        return ambient + (edge_temp - ambient) * jp.exp(
+            -d2 / (2.0 * info["outside_sigma"] ** 2)
+        )
+
     def _plate_range(self, field: Mapping[str, Any], region: jp.ndarray) -> jp.ndarray:
         """``(min, max)`` of the plate field, measured on a ``_RANGE_GRID`` node grid."""
         xs, ys = plate_axes(region, _RANGE_GRID, _RANGE_GRID)
@@ -1741,7 +1756,35 @@ class Thermotaxis(celegans_base.CelegansEnv):
             task_obs=task_obs,
             proprioception=self._get_proprioception(data, info, flatten=False),
         )
-        return collections.OrderedDict(state=obs)
+        if not self._privileged_obs:
+            return collections.OrderedDict(state=obs)
+        # Critic input = the policy's obs plus privileged extras: a critic on state
+        # alone can bias the policy gradient under partial observability.
+        privileged = collections.OrderedDict(
+            task_obs=jp.concatenate([task_obs, self._privileged_extras(data, info)]),
+            proprioception=obs["proprioception"],
+        )
+        return collections.OrderedDict(state=obs, privileged_state=privileged)
+
+    def _privileged_extras(self, data: mjx.Data, info: Mapping[str, Any]) -> jp.ndarray:
+        """Critic-only ``(4,)``: what the reward reads, at the reward point.
+
+        ``[e / max_err, e_plate / max_err, clip(e / success_eps, +/-5), in-band run /
+        hold_steps]`` with ``e`` = signed T - setpoint on the live field (noise
+        included) and ``e_plate`` on the noiseless plate. The first is the progress
+        potential's input, so the value can absorb noise in the reward the actor
+        cannot see (the head sits ~half a noise length from the centroid).
+        """
+        xy = self._body_xy(data)
+        e = self._temperature_at(xy, info) - info["setpoint"]
+        e_plate = self._base_temperature_at(xy, info) - info["setpoint"]
+        hold = jp.minimum(info["in_band_steps"] / self._success_hold, 1.0)
+        return jp.stack([
+            e / info["max_err"],
+            e_plate / info["max_err"],
+            jp.clip(e / info["success_eps"], -5.0, 5.0),
+            hold,
+        ]).astype(jp.float32)
 
     # ------------------------------------------------------------------ rewards
     @staticmethod
