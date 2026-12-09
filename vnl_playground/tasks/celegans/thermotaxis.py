@@ -250,6 +250,14 @@ def default_config() -> config_dict.ConfigDict:
             length_scale={"low": 0.5, "high": 0.5},
             # s, any real; useful ~ctrl_dt (white in time) .. ~episode (near frozen).
             tau={"low": 0.0, "high": 0.0},
+            # Draw for each param with low < high: "uniform" | "log_uniform" (needs
+            # low > 0; frozen episodes come from p_frozen instead).
+            dist="uniform",
+            # "C" | "r" (linear plates only): std given as r = noise slope / temp_slope, so
+            # std_C = r * length_scale * temp_slope and the wrong-way share Phi(-1/r)
+            # does not depend on the scale or the plate.
+            std_units="C",
+            p_frozen=0.0,  # share of episodes with tau forced to 0, on top of the draw
         ),
         # "static": the field never changes (except drifting noise). "diffusing": it is
         # rasterized onto an nx x ny plate grid and follows dT/dt = alpha lap(T) at
@@ -1023,6 +1031,32 @@ class Thermotaxis(celegans_base.CelegansEnv):
         self._noise_on = self._noise["std"][1] > 0.0
         if self._noise_on and self._noise["length_scale"][0] <= 0.0:
             raise ValueError("field_noise.length_scale must be > 0.")
+        self._noise_dist = str(fn.get("dist", "uniform"))
+        if self._noise_dist not in ("uniform", "log_uniform"):
+            raise ValueError(
+                "field_noise.dist must be 'uniform' or 'log_uniform'; got "
+                f"{self._noise_dist!r}."
+            )
+        for name, (lo, hi) in self._noise.items():
+            if self._noise_dist == "log_uniform" and lo < hi and lo <= 0.0:
+                raise ValueError(
+                    f"log_uniform field_noise.{name} needs low > 0 (got {lo}); use "
+                    "field_noise.p_frozen for frozen episodes."
+                )
+        units = str(fn.get("std_units", "C"))
+        if units not in ("C", "r"):
+            raise ValueError(f"field_noise.std_units must be 'C' or 'r'; got {units!r}.")
+        if units == "r" and self._shape_candidates != ["linear"]:
+            raise ValueError(
+                "field_noise.std_units='r' needs gradient_type='linear'; got "
+                f"{self._shape_candidates}."
+            )
+        self._noise_std_r = units == "r"
+        self._noise_p_frozen = float(fn.get("p_frozen", 0.0))
+        if not 0.0 <= self._noise_p_frozen <= 1.0:
+            raise ValueError(
+                f"field_noise.p_frozen ({self._noise_p_frozen}) must be in [0, 1]."
+            )
 
         self._field = make_field_dynamics(
             self._config.field_dynamics,
@@ -1030,11 +1064,18 @@ class Thermotaxis(celegans_base.CelegansEnv):
             ctrl_dt=float(self.ctrl_dt),
             min_region=self._min_region_extent(),
             noise_on=self._noise_on,
-            drifting=self._noise["tau"][1] > 0.0,
+            drifting=self._noise["tau"][1] > 0.0 and self._noise_p_frozen < 1.0,
         )
-        self._drift_margin = (
-            3.0 * self._noise["std"][1] if self._field.drifting else 0.0
-        )
+
+
+    def _sample_noise_param(self, name: str, key: jax.Array) -> jp.ndarray:
+        """One field-noise param: the constant, or a (log-)uniform draw (`field_noise.dist`)."""
+        lo, hi = self._noise[name]
+        if self._noise_dist == "log_uniform" and lo < hi:
+            return jp.exp(
+                jax.random.uniform(key, (), minval=np.log(lo), maxval=np.log(hi))
+            ).astype(jp.float32)
+        return sample_interval((lo, hi), key)
 
     @property
     def _field_is_dynamic(self) -> bool:
@@ -1340,15 +1381,17 @@ class Thermotaxis(celegans_base.CelegansEnv):
         The plate's measured extremes (``plate_range``) and the off-plate asymptote
         ``|ambient - setpoint|`` bound the error over the whole plane, keeping the
         ``progress`` potential in [0, 1]. Diffusion cannot exceed the initial extremes
-        (maximum principle); drifting noise can, hence a 3-std margin. Pin
-        ``progress.max_err`` for a plate-only normalizer.
+        (maximum principle); drifting noise can, hence a margin of 3 x this episode's
+        noise std when it drifts (0 when frozen, so frozen episodes match a noise-free
+        normalizer). Pin ``progress.max_err`` for a plate-only normalizer.
         """
         s = info["setpoint"]
         lo, hi = info["plate_range"][0], info["plate_range"][1]
-        return (
-            jp.max(jp.abs(jp.stack([lo - s, hi - s, info["ambient_temp"] - s])))
-            + self._drift_margin
-        )
+        err = jp.max(jp.abs(jp.stack([lo - s, hi - s, info["ambient_temp"] - s])))
+        if self._field.drifting:
+            std, tau = info["field_noise"][0], info["field_noise"][2]
+            err = err + jp.where(tau > 0.0, 3.0 * std, 0.0)
+        return err
 
     def _thermal_stress(self, data: mjx.Data, info: Mapping[str, Any]) -> jp.ndarray:
         """Dimensionless thermal stress at the body: 0 inside the tolerance band.
@@ -1434,15 +1477,24 @@ class Thermotaxis(celegans_base.CelegansEnv):
 
         noise_keys = jax.random.split(noise_field_key, len(_NOISE_PARAMS) + 1)
         noise_draw = {
-            name: sample_interval(self._noise[name], key)
+            name: self._sample_noise_param(name, key)
             for name, key in zip(_NOISE_PARAMS, noise_keys)
         }
+        noise_ls = jp.maximum(noise_draw["length_scale"], 1e-6)
+        noise_std = noise_draw["std"]
+        if self._noise_std_r:  # r -> C on this plate
+            noise_std = noise_std * noise_ls * plate["temp_slope"]
+        noise_tau = noise_draw["tau"]
+        if self._noise_p_frozen >= 1.0:
+            noise_tau = jp.zeros((), jp.float32)
+        elif self._noise_p_frozen > 0.0:  # fold_in leaves the splits above unchanged
+            frozen = (
+                jax.random.uniform(jax.random.fold_in(noise_field_key, 1), ())
+                < self._noise_p_frozen
+            )
+            noise_tau = jp.where(frozen, 0.0, noise_tau)
         noise = FieldNoise.sample(
-            noise_keys[-1],
-            noise_draw["std"],
-            jp.maximum(noise_draw["length_scale"], 1e-6),
-            _NOISE_FEATURES,
-            tau=noise_draw["tau"],
+            noise_keys[-1], noise_std, noise_ls, _NOISE_FEATURES, tau=noise_tau
         )
         field = self._field.init(shape_id, params, noise, region)
         plate_range = self._plate_range(field, region)
@@ -1505,6 +1557,11 @@ class Thermotaxis(celegans_base.CelegansEnv):
             "rng": stream_key,  # persistent obs-noise stream
             "noise_key": noise_key,  # refreshed each step
             "obs_noise_std": obs_noise_std,  # this episode's sensor-noise std, in C
+            # This episode's field noise: [std C, length_scale cm, tau s (0 = frozen), r].
+            "field_noise": jp.stack([
+                noise_std, noise_ls, noise_tau,
+                noise_std / (noise_ls * plate["temp_slope"]),
+            ]).astype(jp.float32),
             # Ring buffer of past readings, shared by the obs delay and history.
             "temp_history": jp.zeros(self._buf_len, dtype=jp.float32),
             # Observed vs true sensor temperature, for logging (see `_record_obs_temp`).
