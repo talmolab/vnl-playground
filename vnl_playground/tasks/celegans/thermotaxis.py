@@ -329,6 +329,11 @@ def default_config() -> config_dict.ConfigDict:
         # C. elegans thermotaxis works (AFD is a temporal differentiator); at 0 a
         # memoryless policy sees only a level and must infer motion elsewhere.
         obs_history=20,
+        # Control steps between history samples: element k is the reading k * stride
+        # steps back, so the window spans obs_history * stride steps at the same input
+        # width. Point samples, not bin means: a stride near half the head-swing period
+        # or longer aliases the swing (use sensor_tau to low-pass first).
+        obs_history_stride=1,
         reward_terms={
             # Dense guidance: weight * exp(-(err / exp_scale)^2 / 2). A per-step LEVEL,
             # so it rejects undulation noise well but is farmable by loitering.
@@ -615,10 +620,13 @@ class Thermotaxis(celegans_base.CelegansEnv):
 
         # One ring buffer of past readings serves both the transport delay (which picks
         # the read offset) and the observation history (which walks back from it), so it
-        # holds obs_delay + obs_history + 1 samples -- and at least max_obs_delay + 1, so
-        # obs_delay can be raised up to that without resizing anything.
+        # holds obs_delay + obs_history * stride + 1 samples -- and at least
+        # max_obs_delay + 1, so obs_delay can be raised up to that without resizing.
         self._obs_delay = int(self._config.obs_delay)
         self._obs_history = int(self._config.obs_history)
+        self._obs_stride = int(self._config.get("obs_history_stride", 1))
+        if self._obs_stride < 1:
+            raise ValueError(f"obs_history_stride ({self._obs_stride}) must be >= 1.")
         self._privileged_obs = bool(self._config.get("privileged_obs", False))
         self._resolve_obs_noise()
         if self._obs_delay < 0 or self._obs_history < 0:
@@ -632,7 +640,10 @@ class Thermotaxis(celegans_base.CelegansEnv):
                 f"({int(self._config.max_obs_delay)})."
             )
         self._buf_len = (
-            max(int(self._config.max_obs_delay), self._obs_delay + self._obs_history)
+            max(
+                int(self._config.max_obs_delay),
+                self._obs_delay + self._obs_history * self._obs_stride,
+            )
             + 1
         )
 
@@ -1350,13 +1361,14 @@ class Thermotaxis(celegans_base.CelegansEnv):
         """The ``(obs_history + 1,)`` temperature readings observed, most recent first.
 
         Element 0 is the sensor state after RC lag and noise, as it stood ``obs_delay``
-        steps ago; element k is that same channel k steps further back. Both knobs are
+        steps ago; element k is that same channel k * ``obs_history_stride`` steps
+        further back. Both knobs are
         offsets into the one ring buffer :meth:`step` writes, which stores readings
         *after* noise, so a remembered sample is what was actually measured -- re-drawing
         noise per read would let the policy average it away over the history.
         """
         del data
-        offsets = jp.arange(self._obs_history + 1, dtype=jp.int32)
+        offsets = jp.arange(self._obs_history + 1, dtype=jp.int32) * self._obs_stride
         read_idx = (info["hist_index"] - 1 - self._obs_delay - offsets) % self._buf_len
         return info["temp_history"][read_idx]
 
