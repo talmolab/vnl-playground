@@ -334,6 +334,10 @@ def default_config() -> config_dict.ConfigDict:
         # width. Point samples, not bin means: a stride near half the head-swing period
         # or longer aliases the swing (use sensor_tau to low-pass first).
         obs_history_stride=1,
+        # Sample-and-hold sensor: sample every `obs_history_stride` steps from reset and
+        # hold the obs in between, so the newest reading is 0..stride-1 steps old and the
+        # history shifts by one slot per sample. False: the newest reading is current.
+        obs_hold=False,
         reward_terms={
             # Dense guidance: weight * exp(-(err / exp_scale)^2 / 2). A per-step LEVEL,
             # so it rejects undulation noise well but is farmable by loitering.
@@ -627,6 +631,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         self._obs_stride = int(self._config.get("obs_history_stride", 1))
         if self._obs_stride < 1:
             raise ValueError(f"obs_history_stride ({self._obs_stride}) must be >= 1.")
+        self._obs_hold = bool(self._config.get("obs_hold", False))
         self._privileged_obs = bool(self._config.get("privileged_obs", False))
         self._resolve_obs_noise()
         if self._obs_delay < 0 or self._obs_history < 0:
@@ -642,7 +647,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
         self._buf_len = (
             max(
                 int(self._config.max_obs_delay),
-                self._obs_delay + self._obs_history * self._obs_stride,
+                self._obs_delay
+                + self._obs_history * self._obs_stride
+                + (self._obs_stride - 1 if self._obs_hold else 0),
             )
             + 1
         )
@@ -1362,13 +1369,16 @@ class Thermotaxis(celegans_base.CelegansEnv):
 
         Element 0 is the sensor state after RC lag and noise, as it stood ``obs_delay``
         steps ago; element k is that same channel k * ``obs_history_stride`` steps
-        further back. Both knobs are
+        further back; with ``obs_hold`` all of them are taken from the last sample on the
+        stride grid (``obs_clock`` steps ago). Both knobs are
         offsets into the one ring buffer :meth:`step` writes, which stores readings
         *after* noise, so a remembered sample is what was actually measured -- re-drawing
         noise per read would let the policy average it away over the history.
         """
         del data
         offsets = jp.arange(self._obs_history + 1, dtype=jp.int32) * self._obs_stride
+        if self._obs_hold:
+            offsets = offsets + info["obs_clock"]  # steps since the last sample
         read_idx = (info["hist_index"] - 1 - self._obs_delay - offsets) % self._buf_len
         return info["temp_history"][read_idx]
 
@@ -1501,6 +1511,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
             "obs_temp": jp.asarray(0.0, dtype=jp.float32),
             "true_temp": jp.asarray(0.0, dtype=jp.float32),
             "hist_index": jp.asarray(0, dtype=jp.int32),
+            "obs_clock": jp.asarray(0, dtype=jp.int32),  # steps since reset, mod stride
             "sensor_state": jp.asarray(0.0, dtype=jp.float32),  # RC-lag filtered temp
             "prev_err": jp.asarray(0.0, dtype=jp.float32),  # progress-reward baseline
             # Error at the spawn, the reference for `error_reduction/normalized`.
@@ -1655,6 +1666,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         idx = info["hist_index"]
         info["temp_history"] = info["temp_history"].at[idx].set(reading)
         info["hist_index"] = (idx + 1) % self._buf_len
+        info["obs_clock"] = (info["obs_clock"] + 1) % self._obs_stride
         self._record_obs_temp(data, info, true_temp)
 
         # Interoceptive state, updated before obs/terminations read it. The in-band run
