@@ -402,7 +402,13 @@ def default_config() -> config_dict.ConfigDict:
             # closed by `in_band`, not by this. Enabling it shrinks the hovering payoff to
             # (weight_temp - weight_time) per step.
             "time": {"weight": 0.0},
+            # Metabolic proxies on the decoder's muscle ctrl (95 muscles, 0-1), per step.
+            # control: -w * sum(ctrl^2), ~12 at any speed (tonic ~0.33/muscle), so it
+            # barely sees gait. control_diff: -w * sum((ctrl_t - ctrl_{t-1})^2), tracks
+            # undulation frequency and so speed: ~0.12 / 0.27 / 0.43 at 0.1 / 0.3 /
+            # 0.5 mm/s (MaintainVelocity calibration); lin300 reference 1.3 on approach.
             "control": {"weight": 0.0},
+            "control_diff": {"weight": 0.0},
             "energy": {"weight": 0.0, "max_value": 50.0},
         },
         termination_criteria={
@@ -2077,6 +2083,23 @@ class Thermotaxis(celegans_base.CelegansEnv):
         metrics["magnitudes/control"] = metrics["magnitudes/control/per_step"] = (
             ctrl_magnitude
         )
+        return cost
+
+    @_registry.reward("control_diff")
+    def _control_diff_cost(self, data, info, metrics, weight) -> float:
+        """Cost for the change in control between steps, sum((ctrl_t - ctrl_{t-1})^2).
+
+        0 on the first step, whose prev_action is the reset's zero null action (the
+        decoder never emits all zeros), so the cost never charges the jump from rest.
+        """
+        del data
+        diff = jp.sum(jp.square(info["action"] - info["prev_action"]))
+        diff = jp.where(jp.any(info["prev_action"] != 0), diff, 0.0)
+        cost = -weight * diff
+        metrics["costs/control_diff"] = metrics["costs/control_diff/per_step"] = cost
+        metrics["magnitudes/control_diff"] = metrics[
+            "magnitudes/control_diff/per_step"
+        ] = diff
         return cost
 
     @_registry.reward("energy")
