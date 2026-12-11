@@ -1681,6 +1681,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         contacts, force = self._wall_contact_state(data)
         info["wall_contacts"], info["wall_force"] = contacts, force
         info["touching_wall"] = contacts > 0
+        self._record_overflow(data, info)
 
         metrics: dict[str, Any] = {}
         obs = self._get_obs(data, info)
@@ -1693,9 +1694,9 @@ class Thermotaxis(celegans_base.CelegansEnv):
     def step(self, state: mjx_env.State, action: jax.Array) -> mjx_env.State:
         """Advance one control step and update the sensor / success / contact state."""
         n_steps = int(self._config.ctrl_dt / self._config.sim_dt)
-        data = mjx_env.step(self.mjx_model, state.data, action, n_steps)
-
         info = state.info
+        data = self._physics_step(state.data, action, n_steps, info)
+
         info["prev_action"] = info["action"]
         info["action"] = action
 

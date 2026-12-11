@@ -72,6 +72,13 @@ def default_config() -> config_dict.ConfigDict:
         naconmax=16 * 256,
         njmax=256,
         mujoco_impl="jax",
+        # Flag MuJoCo-Warp buffer overflows in info["overflow"] (warp only): nefc > njmax
+        # for this env, or nacon / ncollision > naconmax for the shared contact pool,
+        # which can't say whose contacts it dropped, so it flags every env. Needs the env
+        # to step through `_physics_step` and call `_record_overflow` in reset, and
+        # tasks.wrappers.OverflowTruncationWrapper to turn the flag into a truncation
+        # (wrap_for_brax_training(overflow_truncation=True)). Off: unchanged.
+        overflow_truncation=False,
     )
 
 
@@ -92,6 +99,12 @@ class CelegansEnv(mjx_env.MjxEnv):
     ) -> None:
         """Loads the arena only; call :meth:`add_worm` then :meth:`compile`."""
         super().__init__(config, config_overrides)
+        self._overflow_trunc = bool(self.get_param("overflow_truncation"))
+        impl = str(self.get_param("mujoco_impl")).lower()
+        if self._overflow_trunc and impl != "warp":
+            raise ValueError(
+                f"overflow_truncation reads MuJoCo-Warp counters; mujoco_impl is {impl!r}."
+            )
         self._walker_xml_path = str(self.get_param("walker_xml_path"))
         self._arena_xml_path = str(self.get_param("arena_xml_path"))
         self._spec = mujoco.MjSpec.from_file(self._arena_xml_path)
@@ -618,7 +631,45 @@ class CelegansEnv(mjx_env.MjxEnv):
             any_terminated = jp.logical_or(any_terminated, terminated)
             metrics["terminations/" + name] = jp.astype(terminated, float)
         metrics["terminations/any"] = jp.astype(any_terminated, float)
+        if self._overflow_trunc:
+            # The wrapper ends the episode on its first overflow, so the episode sum is
+            # a 0/1 "cut short by an overflow" flag.
+            metrics["overflow/truncated"] = jp.astype(info["overflow"], float)
         return any_terminated
+
+    def _buffer_overflow(self, data: mjx.Data) -> jax.Array:
+        """True if the last physics call dropped constraint rows or contacts.
+
+        MuJoCo-Warp doesn't raise on a full buffer: it drops the excess and lets the
+        counter run past the cap, which is what this compares. Under RK4 it sees the
+        last stage only; the stages share one sim_dt, so their contact sets match.
+        """
+        imp = data._impl
+        pool = jp.maximum(jp.max(imp.nacon), jp.max(imp.ncollision)) > imp.naconmax
+        return jp.logical_or(jp.any(imp.nefc > imp.njmax), pool)
+
+    def _physics_step(
+        self, data: mjx.Data, action: jax.Array, n_steps: int, info: dict
+    ) -> mjx.Data:
+        """``mjx_env.step``; with ``overflow_truncation`` also sets ``info["overflow"]``
+        to `_buffer_overflow` OR-ed over the substeps (the counters reset every one)."""
+        if not self._overflow_trunc:
+            return mjx_env.step(self.mjx_model, data, action, n_steps)
+
+        def substep(carry, _):
+            d, overflow = carry
+            d = mjx.step(self.mjx_model, d.replace(ctrl=action))
+            return (d, jp.logical_or(overflow, self._buffer_overflow(d))), None
+
+        (data, info["overflow"]), _ = jax.lax.scan(
+            substep, (data, jp.asarray(False)), (), n_steps
+        )
+        return data
+
+    def _record_overflow(self, data: mjx.Data, info: dict) -> None:
+        """Reset's ``info["overflow"]`` (logged only: the wrapper acts on steps)."""
+        if self._overflow_trunc:
+            info["overflow"] = self._buffer_overflow(data)
 
     def _get_body(self, data: mjx.Data, body: str) -> mjx.Data:
         """Bound body view (``xpos``, ``xquat``, ...) by *unsuffixed* name."""

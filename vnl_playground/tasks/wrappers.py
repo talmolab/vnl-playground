@@ -360,3 +360,36 @@ class HighLevelWrapper(wrapper.Wrapper):
         if self._value_obs_key != self._policy_obs_key:
             sizes[self._value_obs_key] = self._value_obs_size
         return sizes
+
+
+class OverflowTruncationWrapper(wrapper.Wrapper):
+    """Ends an env's episode as truncated, not terminated, where the env set
+    ``info["overflow"]`` (dropped contacts or constraint rows; see CelegansEnv's
+    ``overflow_truncation``).
+
+    Goes between brax's EpisodeWrapper, which rewrites ``truncation`` every step, and
+    the auto-reset, which then resets the env; :func:`wrap_for_brax_training` puts it
+    there. brax's GAE zeroes the TD error and advantage of truncated steps, so the bad
+    transition carries no policy or value loss.
+    """
+
+    def step(
+        self, state: wrapper.mjx_env.State, action: jax.Array
+    ) -> wrapper.mjx_env.State:
+        state = self.env.step(state, action)
+        overflow = state.info["overflow"].astype(state.done.dtype)
+        done = jp.maximum(state.done, overflow)
+        state.info["truncation"] = jp.maximum(state.info["truncation"], overflow)
+        state.info["episode_done"] = done  # so episode_metrics restart, as on a time limit
+        return state.replace(done=done)
+
+
+def wrap_for_brax_training(
+    env: wrapper.mjx_env.MjxEnv, overflow_truncation: bool = False, **kwargs: Any
+) -> wrapper.Wrapper:
+    """Drop-in for mujoco_playground's ``wrapper.wrap_for_brax_training``, optionally
+    with :class:`OverflowTruncationWrapper` spliced in under the auto-reset."""
+    env = wrapper.wrap_for_brax_training(env, **kwargs)
+    if overflow_truncation:
+        env.env = OverflowTruncationWrapper(env.env)
+    return env
