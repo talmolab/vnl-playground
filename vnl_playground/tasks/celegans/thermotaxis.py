@@ -2147,8 +2147,33 @@ class Thermotaxis(celegans_base.CelegansEnv):
         # Constant per episode, so the per-step mean is the episode's draw.
         metrics["obs/noise_std/per_step"] = info["obs_noise_std"]
         self._error_reduction_metrics(data, info, metrics)
+        self._kinematics_metrics(data, metrics)
 
         return done
+
+    def _kinematics_metrics(self, data: mjx.Data, metrics: dict) -> None:
+        """Log the body's instantaneous velocity, in cm/s (x10 for mm/s).
+
+        - ``kinematics/speed``: |COM velocity| in the plane (subtreelinvel sensor)
+        - ``kinematics/forward_velocity``: COM velocity along the tail->head chord,
+          + forward, - backward (reversals)
+
+        Instantaneous, so it carries the undulation's within-cycle wobble; the
+        ``/per_step`` episode mean is the average speed.
+        """
+        dim = self.config.dim
+        vel = self.subtree_linvel(data)[:dim]
+        axis = (
+            self._get_body_pos(data, self.body_names[0])
+            - self._get_body_pos(data, self.body_names[-1])
+        )[:dim]
+        axis = axis / (jp.linalg.norm(axis) + 1e-8)
+        metrics["kinematics/speed"] = metrics["kinematics/speed/per_step"] = (
+            jp.linalg.norm(vel)
+        )
+        metrics["kinematics/forward_velocity"] = metrics[
+            "kinematics/forward_velocity/per_step"
+        ] = jp.dot(vel, axis)
 
     def _error_reduction_metrics(
         self, data: mjx.Data, info: Mapping[str, Any], metrics: dict
