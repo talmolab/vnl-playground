@@ -388,8 +388,9 @@ def default_config() -> config_dict.ConfigDict:
                     "nan": 0.0,
                 }
             },
-            # Two independent wall terms, both read from mjx's contact table rather than
-            # the touch sensors (the policy's own noisy channel):
+            # Two independent wall terms, both read from the physics' contacts (per-wall
+            # contact sensors under warp, mjx's contact table under jax) rather than the
+            # touch sensors (the policy's own noisy channel):
             #   wall_collision: -w * touching, blind to force, discourages leaning
             #   wall_impact:    -w * touching * F^2 / (F^2 + force_scale^2)
             # F is the contact normal force in body weights. The Hill squash is quadratic
@@ -552,6 +553,7 @@ class Thermotaxis(celegans_base.CelegansEnv):
         self._wall_names: list[str] = self._add_plate_walls(
             friction, solreffriction, contact_geom
         )
+        self._wall_sensors: list[str] = self._add_wall_contact_sensors()
 
         # NOTE: the floor geom is left exactly as the shared arena defines it -- the
         # thermal region is a task-level construct, not a physical edge, so contact
@@ -574,6 +576,10 @@ class Thermotaxis(celegans_base.CelegansEnv):
         self._wall_geom_ids = np.array(
             [self.mj_model.geom(name).id for name in self._wall_names], dtype=np.int32
         )
+        # Normal axis (0 = x, 1 = y) of each wall: its thinnest horizontal side.
+        self._wall_normal_axis = [
+            int(np.argmin(self.mj_model.geom_size[i][:2])) for i in self._wall_geom_ids
+        ]
         # The two backends store contacts differently; pick the reader once.
         self._wall_contact_state = (
             self._wall_contact_state_warp
@@ -767,6 +773,43 @@ class Thermotaxis(celegans_base.CelegansEnv):
         margin = float(self._config.walls.margin)
         return lx + margin, ly + margin
 
+    def _add_wall_contact_sensors(self) -> list[str]:
+        """Adds a contact sensor per wall (warp only) reading the worm's contacts with it.
+
+        Warp's contact pool is shared by every env, so scanning it can't tell whose
+        contacts are whose; the sensors match per world. MJX's jax impl can't match a
+        body subtree, and walls aren't used there, so it keeps its own reader.
+
+        Returns:
+            Sensor names, in ``self._wall_names`` order; [] if none were added.
+        """
+        if not self._wall_names or str(self.get_param("mujoco_impl")).lower() != "warp":
+            return []
+        # The walker's top body (torso1), not `root_name` (mid-body torso13): a
+        # subtree sensor on that would miss the front half.
+        (top,) = [b for b in self._spec.worldbody.bodies if b.name.endswith(self.suffix)]
+        names = []
+        for wall in self._wall_names:
+            names.append(f"{wall}_contact")
+            self._spec.add_sensor(
+                name=names[-1],
+                type=mujoco.mjtSensor.mjSENS_CONTACT,
+                objtype=mujoco.mjtObj.mjOBJ_XBODY,  # the body's whole subtree
+                objname=top.name,
+                reftype=mujoco.mjtObj.mjOBJ_GEOM,
+                refname=wall,
+                intprm=[3, 3, 1],  # data found|force, reduce netforce, 1 slot
+            )
+        # Warp stores at most this many matches per sensor and world (default 64) but
+        # its netforce loop reads all of them, past the buffer. Allow ~4 contacts per
+        # collidable worm geom (a capsule makes <= 2 with a box), rounded to a power of
+        # two for its tile sort.
+        geoms = top.find_all(mujoco.mjtObj.mjOBJ_GEOM)
+        n_geoms = sum(1 for g in geoms if g.contype or g.conaffinity)
+        maxmatch = 1 << int(np.ceil(np.log2(max(64, 4 * n_geoms))))
+        self._spec.add_numeric(name="contact_sensor_maxmatch", data=[maxmatch])
+        return names
+
     def _wall_force(self, active, adr, efc_force) -> tuple:
         """Shared tail of the two backends: ``(n_contacts, force in body weights)``.
 
@@ -797,23 +840,19 @@ class Thermotaxis(celegans_base.CelegansEnv):
         return self._wall_force(active, contact.efc_address, impl.efc_force)
 
     def _wall_contact_state_warp(self, data: mjx.Data) -> tuple:
-        """Active worm/wall contacts under the warp impl.
+        """Worm/wall contacts under the warp impl, from the per-wall contact sensors.
 
-        Warp names its contact fields flat (``contact__dist``) and fills the buffer
-        dynamically, so only the first ``nacon`` rows are real -- a distance test alone
-        would read stale ones. ``efc_address`` is 2D here, one column per constraint row
-        of the contact, and column 0 is the normal.
+        Each reads ``[n matched, net force]``, the force in the global frame. Its part
+        along the wall's normal is the summed normal force; friction is tangential.
         """
         if not self.has_walls:
             return jp.zeros((), dtype=jp.int32), jp.zeros(())
-        impl = data._impl
-        adr = impl.contact__efc_address[:, 0]
-        is_wall = jp.any(
-            jp.isin(impl.contact__geom, jp.asarray(self._wall_geom_ids)), axis=-1
-        )
-        real = jp.arange(adr.shape[0]) < impl.nacon[0]
-        active = real & (adr >= 0) & is_wall & (impl.contact__dist < 0.0)
-        return self._wall_force(active, adr, impl.efc__force)
+        count, force = 0.0, 0.0
+        for name, axis in zip(self._wall_sensors, self._wall_normal_axis):
+            s = data.bind(self.mjx_model, self._spec.sensor(name)).sensordata
+            count += s[0]
+            force += jp.abs(s[1 + axis])
+        return jp.asarray(count).astype(jp.int32), force / self._worm_weight
 
     # ------------------------------------------------------- exp_scale autotuning
     def _spawn_centroid_offset(self) -> jp.ndarray:
